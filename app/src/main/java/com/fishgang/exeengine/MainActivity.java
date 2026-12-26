@@ -47,7 +47,8 @@ public class MainActivity extends Activity {
 
         out = new TextView(this);
         out.setTypeface(Typeface.MONOSPACE);
-        out.setTextIsSelectable(true);
+        out.setTextColor(0xFFFFFFFF);
+        out.setText("Ready (build 2)\n");
         scroll = new ScrollView(this);
         scroll.addView(out);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -93,7 +94,11 @@ public class MainActivity extends Activity {
         File[] files = apps().listFiles();
         if (files == null) return;
         Arrays.sort(files);
-        for (File f : files) button(programs, f.getName(), v -> run(f));
+        for (File f : files) button(programs, f.getName(), v -> {
+            Toast.makeText(this, "Tapped " + f.getName(), Toast.LENGTH_SHORT).show();
+            try { run(f); }
+            catch (Exception e) { log("Error: " + e + "\n"); }
+        });
     }
 
     @Override protected void onActivityResult(int req, int result, Intent data) {
@@ -105,6 +110,10 @@ public class MainActivity extends Activity {
                 String n = c.getString(c.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
                 if (n != null) name = new File(n).getName();
             }
+        }
+        if (!name.toLowerCase().endsWith(".exe")) {
+            log("Only .exe files can be imported.\n");
+            return;
         }
         try (InputStream from = getContentResolver().openInputStream(uri);
              OutputStream to = new FileOutputStream(new File(apps(), name))) {
@@ -134,9 +143,10 @@ public class MainActivity extends Activity {
             return;
         }
         Process p = proc;
+        log("[engine started]\n");
         new Thread(() -> {
-              try { post(p, "[exit " + p.waitFor() + "]\n"); }
-              catch (InterruptedException ignored) { }
+            try { post(p, "[exit " + p.waitFor() + "]\n"); }
+            catch (InterruptedException ignored) { }
         }).start();
         new Thread(() -> {
             byte[] b = new byte[4096];
