@@ -1,0 +1,24 @@
+workflows:
+  apk:
+    name: EXE Engine APK
+    environment:
+      java: 17
+    scripts:
+      - name: Compile the engine
+        script: |
+          set -e
+          NDK=$(ls -d $ANDROID_SDK_ROOT/ndk/* | sort -V | tail -1)
+          BIN=$(echo $NDK/toolchains/llvm/prebuilt/*/bin)
+          for t in armeabi-v7a:armv7a-linux-androideabi27 arm64-v8a:aarch64-linux-android27; do
+            out=app/src/main/jniLibs/${t%:*}
+            mkdir -p $out
+            $BIN/${t#*:}-clang -O2 -Wall -D_GNU_SOURCE engine/engine.c -o $out/libengine.so
+          done
+      - name: Build APK
+        script: |
+          set -e
+          curl -sSLo /tmp/g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -qo /tmp/g.zip -d /tmp
+          /tmp/gradle-8.7/bin/gradle --no-daemon :app:assembleDebug
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk
