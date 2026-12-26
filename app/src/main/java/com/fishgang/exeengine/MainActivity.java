@@ -40,15 +40,13 @@ public class MainActivity extends Activity {
         });
         root.addView(bar);
 
-        HorizontalScrollView list = new HorizontalScrollView(this);
-        programs = column(LinearLayout.HORIZONTAL);
-        list.addView(programs);
-        root.addView(list);
+        programs = column(LinearLayout.VERTICAL);
+        root.addView(programs);
 
         out = new TextView(this);
         out.setTypeface(Typeface.MONOSPACE);
         out.setTextColor(0xFFFFFFFF);
-        out.setText("Ready (build 2)\n");
+        out.setText("Ready (build 3)\n");
         scroll = new ScrollView(this);
         scroll.addView(out);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -121,8 +119,10 @@ public class MainActivity extends Activity {
             for (int n; (n = from.read(b)) > 0; ) to.write(b, 0, n);
         } catch (IOException e) {
             log("Import failed: " + e.getMessage() + "\n");
+            return;
         }
         refresh();
+        run(new File(apps(), name));          // run right after import
     }
 
     private void run(File exe) {
