@@ -135,6 +135,10 @@ public class MainActivity extends Activity {
         }
         Process p = proc;
         new Thread(() -> {
+              try { post(p, "[exit " + p.waitFor() + "]\n"); }
+              catch (InterruptedException ignored) { }
+        }).start();
+        new Thread(() -> {
             byte[] b = new byte[4096];
             try (InputStream s = p.getInputStream()) {
                 for (int n; (n = s.read(b)) > 0; ) post(p, new String(b, 0, n, StandardCharsets.UTF_8));
