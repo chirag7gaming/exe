@@ -7,15 +7,22 @@ workflows:
       - name: Put files in place
         script: |
           set -e
-          J=app/src/main/java/com/fishgang/exeengine
-          mkdir -p $J
-          cp app.gradle app/build.gradle
-          cp AndroidManifest.xml app/src/main/
-          cp MainActivity.java $J/
+          echo "Files in this repo:"; find . -type f -not -path './.git/*'
+          put() {   # put NAME DESTINATION: newest layout first, else keep what is there
+            src=$(find . -type f -name "$1" -not -path './.git/*' | awk '{print length($0)" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
+            if [ -n "$src" ] && [ ! "$src" -ef "$2" ]; then mkdir -p $(dirname $2); cp "$src" "$2"; fi
+          }
+          put app.gradle app/build.gradle
+          put AndroidManifest.xml app/src/main/AndroidManifest.xml
+          put MainActivity.java app/src/main/java/com/fishgang/exeengine/MainActivity.java
+          put app_engine.c app_engine.c
+          [ -f app_engine.c ] || put engine.c app_engine.c
+          for f in settings.gradle app/build.gradle app/src/main/AndroidManifest.xml app/src/main/java/com/fishgang/exeengine/MainActivity.java app_engine.c; do
+            [ -f $f ] || { echo "MISSING: $f"; exit 1; }
+          done
       - name: Compile the engine
         script: |
           set -e
-          if [ ! -f app_engine.c ]; then echo "app_engine.c is not at the top of the repo. Files here:"; ls -R . | head -40; exit 1; fi
           NDK=$(ls -d $ANDROID_SDK_ROOT/ndk/* | sort -V | tail -1)
           BIN=$(echo $NDK/toolchains/llvm/prebuilt/*/bin)
           for t in armeabi-v7a:armv7a-linux-androideabi27 arm64-v8a:aarch64-linux-android27; do
