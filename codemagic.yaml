@@ -4,15 +4,24 @@ workflows:
     environment:
       java: 17
     scripts:
+      - name: Put files in place
+        script: |
+          set -e
+          J=app/src/main/java/com/fishgang/exeengine
+          mkdir -p $J
+          cp app.gradle app/build.gradle
+          cp AndroidManifest.xml app/src/main/
+          cp MainActivity.java $J/
       - name: Compile the engine
         script: |
           set -e
+          if [ ! -f app_engine.c ]; then echo "app_engine.c is not at the top of the repo. Files here:"; ls -R . | head -40; exit 1; fi
           NDK=$(ls -d $ANDROID_SDK_ROOT/ndk/* | sort -V | tail -1)
           BIN=$(echo $NDK/toolchains/llvm/prebuilt/*/bin)
           for t in armeabi-v7a:armv7a-linux-androideabi27 arm64-v8a:aarch64-linux-android27; do
             out=app/src/main/jniLibs/${t%:*}
             mkdir -p $out
-            $BIN/${t#*:}-clang -O2 -Wall -D_GNU_SOURCE engine/engine.c -o $out/libengine.so
+            $BIN/${t#*:}-clang -O2 -Wall -D_GNU_SOURCE app_engine.c -o $out/libengine.so
           done
       - name: Build APK
         script: |
