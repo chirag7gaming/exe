@@ -301,6 +301,7 @@ public class MainActivity extends Activity {
         @Override public void draw(Canvas c) {
             float w = getBounds().width(), h = getBounds().height();
             p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFF000000);
             p.setShader(new LinearGradient(0, 0, 0, h, 0xFF4FB7F0, 0xFF07356E, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
             p.setShader(null);
