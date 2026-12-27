@@ -29,6 +29,7 @@ public class MainActivity extends Activity {
     private LinearLayout window;
     private TextView title;
     private File saving;
+    private final StringBuilder report = new StringBuilder();
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -95,6 +96,9 @@ public class MainActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         key(bar, "console", 0xFF5CC45C, 0xFF2E8B2E, v ->
             window.setVisibility(window.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        key(bar, "Report", 0xFF5A9BFF, 0xFF1C5FD6, v -> popup().setTitle("Last run")
+                .setMessage(report.length() == 0 ? "Nothing has run yet." : report.toString())
+                .setPositiveButton("Close", null).show());
         key(bar, "Kill", 0xFF5A9BFF, 0xFF1C5FD6, v -> kill());
         key(bar, "Clear", 0xFF5A9BFF, 0xFF1C5FD6, v -> out.setText(""));
         key(bar, "Files: allow", 0xFF5A9BFF, 0xFF1C5FD6, v -> {
@@ -239,8 +243,9 @@ public class MainActivity extends Activity {
     }
 
     private void actions(File f) {
-        popup().setTitle(f.getName()).setItems(new String[]{"Open in HTML Viewer", "Save a copy", "Delete"}, (d, i) -> {
-            if (i == 0) view(f);
+        popup().setTitle(f.getName()).setItems(new String[]{"Open in HTML Viewer", "Save a copy", "Delete", "Edit in Notepad"}, (d, i) -> {
+            if (i == 3) notepad(f);
+            else if (i == 0) view(f);
             else if (i == 1) {
                 saving = f;
                 Intent s = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
@@ -307,6 +312,7 @@ public class MainActivity extends Activity {
             startActivityForResult(i, 1);
         });
         icon("My Computer", false, v -> explore(drive()));
+        icon("Notepad", false, v -> notepad(new File(drive(), "untitled.txt")));
         File[] files = apps().listFiles();
         if (files == null) return;
         Arrays.sort(files);
@@ -348,6 +354,8 @@ public class MainActivity extends Activity {
         window.setVisibility(View.VISIBLE);
         title.setText(exe.getName() + " - Console");
         log("\n> " + exe.getName() + "\n");
+        report.setLength(0);
+        note(exe.getName() + "  (Files: " + modes[mode] + ")");
         ProcessBuilder pb = new ProcessBuilder(
                 getApplicationInfo().nativeLibraryDir + "/libengine.so",
                 "--files=" + modes[mode], exe.getAbsolutePath());
@@ -377,12 +385,63 @@ public class MainActivity extends Activity {
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
                 for (String line; (line = r.readLine()) != null; ) {
-                    if (!line.startsWith("\u0001")) { post(p, line + "\n"); continue; }
-                    String[] q = line.substring(1).split("\t", -1);
-                    runOnUiThread(() -> { if (p == proc) ask(q); });
+                    String[] q = line.startsWith("\u0001") ? line.substring(1).split("\t", -1) : null;
+                    String text = line;
+                    runOnUiThread(() -> { if (p == proc) event(q, text); });
                 }
             } catch (IOException ignored) { }
         }).start();
+    }
+
+    /* one line from the engine: a question, a route, a report entry or a message */
+    private void event(String[] q, String line) {
+        if (q == null) {
+            log(line + "\n");
+            if (line.startsWith("[sandbox]") || line.startsWith("engine:")) note(line);
+        } else if (q[0].equals("CALL") && q.length > 2) {
+            boolean moved = q[1].equals("MessageBoxA") || q[1].equals("WinExec") || q[1].equals("ShellExecuteA");
+            note((moved ? "translated  " : "handled     ") + q[1] + " x" + q[2]);
+        } else if (q[0].equals("OPEN") && q.length > 2) {
+            note("opened in app  " + q[2]);
+            File f = q[2].isEmpty() ? new File(drive(), "untitled.txt")
+                    : new File(drive(), q[2].replaceFirst("^[Cc]:", "").replace('\\', '/'));
+            if (q[1].equals("html")) view(f); else notepad(f);
+        } else if (q[0].equals("URL") && q.length > 1) {
+            note("link requested  " + q[1]);
+            popup().setTitle("Open this link?").setMessage(q[1])
+                    .setPositiveButton("Open", (d, w) -> {
+                        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(q[1]))); }
+                        catch (ActivityNotFoundException e) { log("No app can open this link.\n"); }
+                    })
+                    .setNegativeButton("Block", null).show();
+        } else ask(q);
+    }
+
+    private void note(String line) {
+        if (report.length() < 8000) report.append(line).append('\n');
+    }
+
+    private void notepad(File f) {
+        EditText text = new EditText(this);
+        text.setTypeface(Typeface.MONOSPACE);
+        text.setGravity(Gravity.TOP);
+        text.setMinLines(10);
+        if (f.length() > 200000) { log("Too big for Notepad.\n"); return; }
+        if (f.isFile()) {
+            try (InputStream in = new FileInputStream(f)) {
+                byte[] b = new byte[(int) f.length()];
+                new DataInputStream(in).readFully(b);
+                text.setText(new String(b, StandardCharsets.UTF_8));
+            } catch (IOException e) { log("Could not read: " + e.getMessage() + "\n"); return; }
+        }
+        popup().setTitle(f.getName() + " - Notepad").setView(text)
+                .setPositiveButton("Save", (d, w) -> {
+                    try (OutputStream o = new FileOutputStream(f)) {
+                        o.write(text.getText().toString().getBytes(StandardCharsets.UTF_8));
+                        log("Saved " + f.getName() + "\n");
+                    } catch (IOException e) { log("Could not save: " + e.getMessage() + "\n"); }
+                })
+                .setNegativeButton("Close", null).show();
     }
 
     private void ask(String[] q) {
