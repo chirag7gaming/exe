@@ -146,7 +146,7 @@ public class MainActivity extends Activity {
 
     private void icon(String name, boolean add, View.OnClickListener click) {
         TextView t = new TextView(this);
-        Picture picture = new Picture(add);
+        Drawable picture = name.equals("My Computer") ? new FishScreen() : new Picture(add);
         picture.setBounds(0, 0, dp(48), dp(48));
         t.setCompoundDrawables(null, picture, null, null);
         t.setText(name);
@@ -451,6 +451,35 @@ public class MainActivity extends Activity {
         @Override public void setAlpha(int a) { }
         @Override public void setColorFilter(ColorFilter f) { }
         @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /* My Computer: an old beige monitor with a fish swimming on it. */
+    private static class FishScreen extends Drawable {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private void box(Canvas c, int color, float l, float t, float r, float b, float round) {
+            float u = getBounds().width() / 48f;
+            p.setColor(color);
+            c.drawRoundRect(l * u, t * u, r * u, b * u, round * u, round * u, p);
+        }
+        @Override public void draw(Canvas c) {
+            float u = getBounds().width() / 48f;
+            box(c, 0xFFD8CFAE, 4, 4, 44, 36, 5);       // case
+            box(c, 0xFF0F6F74, 9, 8, 39, 30, 3);       // screen
+            box(c, 0xFFB9AF8C, 18, 36, 30, 40, 0);     // neck
+            box(c, 0xFFD8CFAE, 8, 39, 40, 45, 3);      // base
+            box(c, 0xFF6A6450, 26, 41.5f, 36, 42.8f, 0); // disk slot
+            box(c, 0xFFFFA630, 16, 14, 31, 24, 8);     // fish body
+            android.graphics.Path tail = new android.graphics.Path();
+            tail.moveTo(30 * u, 19 * u);
+            tail.lineTo(36 * u, 13.5f * u);
+            tail.lineTo(36 * u, 24.5f * u);
+            tail.close();
+            c.drawPath(tail, p);
+            box(c, 0xFF10252A, 19, 16.5f, 21.4f, 18.9f, 2); // eye
+        }
+        @Override public void setAlpha(int a) { }
+        @Override public void setColorFilter(ColorFilter f) { }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     /* Icon: a little program window, or a plus for Import. */
