@@ -1,13 +1,16 @@
 package com.fishgang.exeengine;
 
 import android.app.*;
-import android.content.Intent;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.os.*;
+import java.lang.Process;
+import android.provider.Settings;
 import android.database.Cursor;
 import android.graphics.*;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
-import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.view.*;
 import android.widget.*;
@@ -25,6 +28,7 @@ public class MainActivity extends Activity {
     private GridLayout programs;
     private LinearLayout window;
     private TextView title;
+    private File saving;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -157,6 +161,137 @@ public class MainActivity extends Activity {
         programs.addView(t, p);
     }
 
+
+    /* ---- where C: lives ---- */
+    private final String[] places = {"App private (/data/data)", "Android/data", "Download", "EXE Engine"};
+
+    private File[] roots() {
+        File sd = Environment.getExternalStorageDirectory();
+        return new File[]{new File(getFilesDir(), "sandbox"), new File(getExternalFilesDir(null), "sandbox"),
+                new File(sd, "Download"), new File(sd, "EXE Engine")};
+    }
+
+    private int place() {
+        return getPreferences(MODE_PRIVATE).getInt("place", 0);
+    }
+
+    /* The two public folders need a storage permission first. */
+    private boolean allowed(int i) {
+        if (i < 2) return true;
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (Environment.isExternalStorageManager()) return true;
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return false;
+        }
+        if (checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == PackageManager.PERMISSION_GRANTED) return true;
+        requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 3);
+        return false;
+    }
+
+    private File drive() {
+        File d = roots()[place()];
+        d.mkdirs();
+        return d;
+    }
+
+    private AlertDialog.Builder popup() {
+        return new AlertDialog.Builder(this, android.R.style.Theme_Material_Light_Dialog_Alert);
+    }
+
+    private void choosePlace() {
+        popup().setTitle("Where should C: be?").setSingleChoiceItems(places, place(), (d, i) -> {
+            d.dismiss();
+            if (!allowed(i)) {
+                log("Allow storage access, then choose the location again.\n");
+                return;
+            }
+            Runnable use = () -> {
+                getPreferences(MODE_PRIVATE).edit().putInt("place", i).apply();
+                log("C: is now " + drive() + "\n");
+            };
+            if (i < 2) { use.run(); return; }
+            popup().setTitle("Shared folder")
+                .setMessage("Programs can read and overwrite files in " + roots()[i]
+                        + ". Set Files to ask if you want to approve each one.")
+                .setPositiveButton("Use it", (x, w) -> use.run())
+                .setNegativeButton("Cancel", null).show();
+        }).show();
+    }
+
+    private void explore(File dir) {
+        File[] found = dir.listFiles();
+        if (found == null) found = new File[0];
+        Arrays.sort(found);
+        File[] list = found;
+        String[] names = new String[list.length];
+        for (int i = 0; i < list.length; i++) names[i] = list[i].getName() + (list[i].isDirectory() ? "/" : "");
+        AlertDialog.Builder b = popup()
+                .setTitle("C:\\" + dir.getPath().substring(drive().getPath().length()).replace('/', '\\'))
+                .setNeutralButton("Change location", (d, w) -> choosePlace())
+                .setNegativeButton("Close", null);
+        if (list.length == 0) b.setMessage("Empty.\n" + dir);
+        else b.setItems(names, (d, i) -> {
+            if (list[i].isDirectory()) explore(list[i]);
+            else actions(list[i]);
+        });
+        b.show();
+    }
+
+    private void actions(File f) {
+        popup().setTitle(f.getName()).setItems(new String[]{"Open in HTML Viewer", "Save a copy", "Delete"}, (d, i) -> {
+            if (i == 0) view(f);
+            else if (i == 1) {
+                saving = f;
+                Intent s = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
+                s.setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, f.getName());
+                startActivityForResult(s, 2);
+            } else popup().setTitle("Delete " + f.getName() + "?")
+                    .setPositiveButton("Delete", (x, w) -> log(f.delete() ? "Deleted\n" : "Could not delete\n"))
+                    .setNegativeButton("Cancel", null).show();
+        }).show();
+    }
+
+    private void view(File f) {
+        Uri uri = new Uri.Builder().scheme("content").authority("com.fishgang.exeengine.files")
+                .path(f.getAbsolutePath()).build();
+        String low = f.getName().toLowerCase();
+        Intent v = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, low.endsWith(".html") || low.endsWith(".htm") ? "text/html" : "text/plain")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(new Intent(v).setPackage("com.android.htmlviewer"));
+        } catch (ActivityNotFoundException missing) {
+            try { startActivity(v); }
+            catch (ActivityNotFoundException none) { log("No app can open this file.\n"); }
+        }
+    }
+
+    private void copy(File from, Uri to) {
+        try (InputStream in = new FileInputStream(from);
+             OutputStream os = getContentResolver().openOutputStream(to)) {
+            byte[] b = new byte[8192];
+            for (int n; (n = in.read(b)) > 0; ) os.write(b, 0, n);
+            log("Copy saved\n");
+        } catch (IOException e) {
+            log("Save failed: " + e.getMessage() + "\n");
+        }
+    }
+
+    /* Lends one file, read-only, to the app that was asked to open it. */
+    public static class Share extends ContentProvider {
+        @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+            if (!"r".equals(mode)) throw new FileNotFoundException("read only");
+            return ParcelFileDescriptor.open(new File(uri.getPath()), ParcelFileDescriptor.MODE_READ_ONLY);
+        }
+        @Override public boolean onCreate() { return true; }
+        @Override public String getType(Uri uri) { return "text/plain"; }
+        @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+        @Override public Uri insert(Uri u, ContentValues v) { return null; }
+        @Override public int delete(Uri u, String s, String[] a) { return 0; }
+        @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+    }
+
     private File apps() {
         File d = new File(getFilesDir(), "apps");
         d.mkdirs();
@@ -171,6 +306,7 @@ public class MainActivity extends Activity {
             i.setType("*/*");
             startActivityForResult(i, 1);
         });
+        icon("My Computer", false, v -> explore(drive()));
         File[] files = apps().listFiles();
         if (files == null) return;
         Arrays.sort(files);
@@ -178,6 +314,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onActivityResult(int req, int result, Intent data) {
+        if (req == 2 && result == RESULT_OK && data != null && saving != null) copy(saving, data.getData());
         if (req != 1 || result != RESULT_OK || data == null) return;
         Uri uri = data.getData();
         String name = "program.exe";
@@ -216,6 +353,8 @@ public class MainActivity extends Activity {
                 "--files=" + modes[mode], exe.getAbsolutePath());
         pb.directory(getFilesDir());
         pb.environment().put("EXE_UI", "1");
+        if (!allowed(place())) { log("Storage access is needed for this C: location.\n"); return; }
+        pb.environment().put("EXE_SANDBOX", drive().getAbsolutePath());
         try {
             proc = pb.start();
         } catch (IOException e) {
