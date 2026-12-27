@@ -29,13 +29,18 @@ public class MainActivity extends Activity {
     private LinearLayout window;
     private TextView title;
     private File saving;
+    private FrameLayout desk;
+    /* windows the running program created: handle -> view on screen */
+    private final java.util.HashMap<Integer, View> views = new java.util.HashMap<>();
+    private final java.util.HashMap<Integer, FrameLayout> bodies = new java.util.HashMap<>();
+    private final java.util.HashMap<Integer, TextView> captions = new java.util.HashMap<>();
     private final StringBuilder report = new StringBuilder();
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout root = box(LinearLayout.VERTICAL);
-        FrameLayout desk = new FrameLayout(this);
+        desk = new FrameLayout(this);
         desk.setBackground(new Wallpaper());
         programs = new GridLayout(this);
         programs.setColumnCount(Math.max(3, getResources().getConfiguration().screenWidthDp / 96));
@@ -355,6 +360,7 @@ public class MainActivity extends Activity {
         title.setText(exe.getName() + " - Console");
         log("\n> " + exe.getName() + "\n");
         report.setLength(0);
+        closeWindows();
         note(exe.getName() + "  (Files: " + modes[mode] + ")");
         ProcessBuilder pb = new ProcessBuilder(
                 getApplicationInfo().nativeLibraryDir + "/libengine.so",
@@ -389,6 +395,7 @@ public class MainActivity extends Activity {
                     String text = line;
                     runOnUiThread(() -> { if (p == proc) event(q, text); });
                 }
+                runOnUiThread(() -> { if (p == proc) closeWindows(); });
             } catch (IOException ignored) { }
         }).start();
     }
@@ -399,13 +406,15 @@ public class MainActivity extends Activity {
             log(line + "\n");
             if (line.startsWith("[sandbox]") || line.startsWith("engine:")) note(line);
         } else if (q[0].equals("CALL") && q.length > 2) {
-            boolean moved = q[1].equals("MessageBoxA") || q[1].equals("WinExec") || q[1].equals("ShellExecuteA");
+            boolean moved = q[1].equals("CreateWindowExA") || q[1].equals("MessageBoxA") || q[1].equals("WinExec") || q[1].equals("ShellExecuteA");
             note((moved ? "translated  " : "handled     ") + q[1] + " x" + q[2]);
         } else if (q[0].equals("OPEN") && q.length > 2) {
             note("opened in app  " + q[2]);
             File f = q[2].isEmpty() ? new File(drive(), "untitled.txt")
                     : new File(drive(), q[2].replaceFirst("^[Cc]:", "").replace('\\', '/'));
             if (q[1].equals("html")) view(f); else notepad(f);
+        } else if (q[0].equals("WIN") && q.length > 2) {
+            windowEvent(q);
         } else if (q[0].equals("URL") && q.length > 1) {
             note("link requested  " + q[1]);
             popup().setTitle("Open this link?").setMessage(q[1])
@@ -415,6 +424,98 @@ public class MainActivity extends Activity {
                     })
                     .setNegativeButton("Block", null).show();
         } else ask(q);
+    }
+
+    private void windowEvent(String[] q) {
+        int h = Integer.parseInt(q[2]);
+        if (q[1].equals("new") && q.length > 10) {
+            newWindow(h, Integer.parseInt(q[3]), q[4], Integer.parseInt(q[5]), Integer.parseInt(q[6]),
+                    Integer.parseInt(q[7]), Integer.parseInt(q[8]), q[9].equals("1"), q[10]);
+        } else if (q[1].equals("show") && views.containsKey(h)) {
+            views.get(h).setVisibility(q[3].equals("1") ? View.VISIBLE : View.GONE);
+        } else if (q[1].equals("text") && captions.containsKey(h)) {
+            captions.get(h).setText(q[3]);
+        } else if (q[1].equals("del") && views.containsKey(h)) {
+            View v = views.remove(h);
+            if (v.getParent() != null) ((ViewGroup) v.getParent()).removeView(v);
+            bodies.remove(h);
+            captions.remove(h);
+        }
+    }
+
+    /* Windows pixels are treated as dp. */
+    private void newWindow(int h, int parent, String kind, int x, int y, int w, int ht, boolean shown, String text) {
+        View v;
+        if (kind.equals("w")) {
+            LinearLayout frame = box(LinearLayout.VERTICAL);
+            frame.setBackground(fill(0xFFECE9D8, 0xFFECE9D8, 0xFF0A55DD, 8));
+            frame.setPadding(dp(3), dp(3), dp(3), dp(3));
+            frame.setClickable(true);
+            LinearLayout head = box(LinearLayout.HORIZONTAL);
+            head.setBackground(fill(0xFF2F8CFF, 0xFF0046C8, 0, 6));
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView caption = new TextView(this);
+            caption.setText(text);
+            caption.setTextColor(Color.WHITE);
+            caption.setSingleLine();
+            caption.setPadding(dp(8), dp(4), 0, dp(4));
+            head.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
+            key(head, "X", 0xFFF08060, 0xFFC0341D, c -> send("\u0002x " + h + "\n"));
+            frame.addView(head);
+            FrameLayout body = new FrameLayout(this);
+            frame.addView(body, new LinearLayout.LayoutParams(dp(w), dp(Math.max(40, ht - 30))));
+            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2);
+            p.leftMargin = dp(x);
+            p.topMargin = dp(y);
+            desk.addView(frame, p);
+            drag(caption, frame);
+            bodies.put(h, body);
+            captions.put(h, caption);
+            window.setVisibility(View.GONE);        // the console steps aside
+            v = frame;
+        } else {
+            FrameLayout body = bodies.get(parent);
+            if (body == null) return;
+            TextView t = new TextView(this);
+            t.setText(text);
+            t.setTextColor(Color.BLACK);
+            if (kind.equals("b")) {
+                t.setGravity(Gravity.CENTER);
+                t.setBackground(fill(Color.WHITE, 0xFFD6D2C2, 0xFF33558A, 4));
+                t.setOnClickListener(c -> send("\u0002c " + h + "\n"));
+            }
+            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(dp(w), dp(ht));
+            p.leftMargin = dp(x);
+            p.topMargin = dp(y);
+            body.addView(t, p);
+            captions.put(h, t);
+            v = t;
+        }
+        v.setVisibility(shown ? View.VISIBLE : View.GONE);
+        views.put(h, v);
+    }
+
+    private void drag(View handle, View frame) {
+        float[] from = new float[2];
+        handle.setOnTouchListener((v, e) -> {
+            FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) frame.getLayoutParams();
+            if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                p.leftMargin += (int) (e.getRawX() - from[0]);
+                p.topMargin += (int) (e.getRawY() - from[1]);
+                frame.setLayoutParams(p);
+            }
+            from[0] = e.getRawX();
+            from[1] = e.getRawY();
+            return true;
+        });
+    }
+
+    private void closeWindows() {
+        for (View v : views.values())
+            if (v.getParent() != null) ((ViewGroup) v.getParent()).removeView(v);
+        views.clear();
+        bodies.clear();
+        captions.clear();
     }
 
     private void note(String line) {
@@ -482,6 +583,7 @@ public class MainActivity extends Activity {
 
     private void kill() {
         if (dialog != null) dialog.dismiss();
+        closeWindows();
         if (proc != null && proc.isAlive()) {
             proc.destroy();
             log("\n[killed]\n");
