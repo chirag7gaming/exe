@@ -39,6 +39,12 @@ static uint32_t f32(void) { uint32_t v = rd32(eip); eip += 4; return v; }
 static uint32_t s8(void) { return (uint32_t)(int32_t)(int8_t)f8(); }
 
 typedef struct { int reg, rm, is_mem; uint32_t addr; } ModRM;
+/* Thread block behind FS. Only the fields filled in load() are offered. */
+static uint32_t teb; static int use_fs;
+static uint32_t fs_addr(uint32_t off) {
+    if (off != 0 && off != 4 && off != 8 && off != 0x18) die("FS:[0x%x] is not supported yet", off);
+    return teb + off;
+}
 static ModRM modrm(void) {
     uint8_t b = f8(); int mod = b >> 6;
     ModRM m = { (b >> 3) & 7, b & 7, mod != 3, 0 };
@@ -51,10 +57,10 @@ static ModRM modrm(void) {
     else m.addr = r[m.rm];
     if (mod == 1) m.addr += s8();
     if (mod == 2) m.addr += f32();
+    if (use_fs) m.addr = fs_addr(m.addr);
     return m;
 }
 static uint32_t get(ModRM m) { return m.is_mem ? rd32(m.addr) : r[m.rm]; }
-static void set(ModRM m, uint32_t v) { if (m.is_mem) wr32(m.addr, v); else r[m.rm] = v; }
 
 static int cf, sf, of, pf;
 static void result_flags(uint32_t v, int bits) {
@@ -76,10 +82,6 @@ static uint32_t arith(int op, uint32_t a, uint32_t b, int bits) {
     }
     result_flags(v, bits);
     return v;
-}
-static void alu(int op, uint32_t a, uint32_t b, ModRM *dst, int reg) {
-    uint32_t v = arith(op, a, b, 32);
-    if (op != 7) { if (dst) set(*dst, v); else r[reg] = v; }
 }
 /* the 16 x86 conditions, used by Jcc, SETcc and CMOVcc */
 static int cond(int c) {
@@ -351,75 +353,198 @@ static void load(const char *path) {
         }
     }
     eip = base + F(opt + 16, 4);
-    r[ESP] = base + MEM_SIZE - 64;
+    teb = base + MEM_SIZE - 0x1000;
+    wr32(teb, 0xFFFFFFFFu);          /* no exception handlers yet */
+    wr32(teb + 4, teb);              /* stack base */
+    wr32(teb + 8, teb - (1u << 20)); /* stack limit */
+    wr32(teb + 0x18, teb);           /* self */
+    r[ESP] = teb - 64;
 }
 
+/* ---- operands of 8, 16 or 32 bits ---- */
+static uint32_t rg(int i, int n) {
+    if (n == 8) return (r[i & 3] >> (i > 3 ? 8 : 0)) & 0xFF;
+    return n == 16 ? r[i] & 0xFFFF : r[i];
+}
+static void wg(int i, uint32_t v, int n) {
+    if (n == 8) { int s = i > 3 ? 8 : 0; r[i & 3] = (r[i & 3] & ~(0xFFu << s)) | ((v & 0xFF) << s); }
+    else if (n == 16) r[i] = (r[i] & 0xFFFF0000u) | (v & 0xFFFF);
+    else r[i] = v;
+}
+static uint32_t rd(ModRM m, int n) {
+    uint32_t v = 0;
+    if (!m.is_mem) return rg(m.rm, n);
+    memcpy(&v, ptr(m.addr, n / 8), n / 8); return v;
+}
+static void wr(ModRM m, uint32_t v, int n) {
+    if (m.is_mem) memcpy(ptr(m.addr, n / 8), &v, n / 8); else wg(m.rm, v, n);
+}
+static uint32_t imm(int n) {
+    if (n == 8) return f8();
+    if (n == 16) { uint32_t lo = f8(); return lo | (uint32_t)f8() << 8; }
+    return f32();
+}
+static int64_t sx(uint32_t v, int n) { return n == 8 ? (int8_t)v : n == 16 ? (int16_t)v : (int32_t)v; }
+
+static uint32_t shift(int op, uint32_t v, int count, int n) {
+    uint32_t mask = n == 32 ? 0xFFFFFFFFu : (1u << n) - 1, res;
+    count &= 31; v &= mask;
+    if (!count) return v;                        /* flags unchanged */
+    if (op == 0 || op == 1) {                    /* ROL, ROR */
+        int c = count % n;
+        if (op == 1) c = (n - c) % n;
+        res = c ? ((v << c) | (v >> (n - c))) & mask : v;
+        if (op == 0) { cf = res & 1; of = ((res >> (n - 1)) & 1) ^ cf; }
+        else { cf = (res >> (n - 1)) & 1; of = cf ^ ((res >> (n - 2)) & 1); }
+        return res;
+    }
+    if (op == 4 || op == 6) {                    /* SHL */
+        cf = count <= n ? (v >> (n - count)) & 1 : 0;
+        res = (v << count) & mask; of = ((res >> (n - 1)) & 1) ^ cf;
+    } else if (op == 5) {                        /* SHR */
+        cf = (v >> (count - 1)) & 1; res = v >> count; of = (v >> (n - 1)) & 1;
+    } else if (op == 7) {                        /* SAR */
+        int64_t s = sx(v, n);
+        cf = (s >> (count - 1)) & 1; res = (uint32_t)(s >> count) & mask; of = 0;
+    } else { die("RCL/RCR are not supported"); return 0; }
+    result_flags(res, n);
+    return res;
+}
+static uint32_t imul(uint32_t a, uint32_t b, int n) {
+    int64_t full = sx(a, n) * sx(b, n);
+    cf = of = full != sx((uint32_t)full, n);
+    return (uint32_t)full;
+}
+static void group3(ModRM m, int n) {             /* TEST NOT NEG MUL IMUL DIV IDIV */
+    uint32_t v = rd(m, n), acc = rg(EAX, n), hi = n == 8 ? rg(4, 8) : rg(EDX, n);
+    switch (m.reg) {
+    case 0: case 1: arith(4, v, imm(n), n); return;
+    case 2: wr(m, ~v, n); return;
+    case 3: wr(m, arith(5, 0, v, n), n); return;
+    case 4: case 5: {
+        uint64_t full = m.reg == 4 ? (uint64_t)acc * v : (uint64_t)(sx(acc, n) * sx(v, n));
+        uint32_t lo = (uint32_t)full, up = (uint32_t)(full >> n);
+        if (m.reg == 4) cf = of = ((up & (n == 32 ? 0xFFFFFFFFu : (1u << n) - 1)) != 0);
+        else cf = of = (int64_t)full != sx(lo, n);
+        if (n == 8) wg(EAX, (uint32_t)full, 16);
+        else { wg(EAX, lo, n); wg(EDX, up, n); }
+        return;
+    }
+    default: break;
+    }
+    if (!v) die("division by zero");
+    uint64_t top = ((uint64_t)hi << n) | acc;
+    uint32_t q, rem;
+    if (m.reg == 6) {
+        if (top / v >> n) die("division overflow");
+        q = (uint32_t)(top / v); rem = (uint32_t)(top % v);
+    } else {
+        int64_t num = n == 32 ? (int64_t)top : n == 16 ? (int32_t)(uint32_t)top : (int16_t)top, d = sx(v, n);
+        if (d == -1 && num == INT64_MIN) die("division overflow");
+        if (num / d != sx((uint32_t)(num / d), n)) die("division overflow");
+        q = (uint32_t)(num / d); rem = (uint32_t)(num % d);
+    }
+    wg(EAX, q, n);
+    if (n == 8) wg(4, rem, 8); else wg(EDX, rem, n);
+}
+
+static void step(void) {
+    at = eip;
+    uint8_t op = f8(); ModRM m; uint32_t v; int osize = 32;
+    use_fs = 0;
+    while (op == 0x66 || op == 0x64 || op == 0xF0) {
+        if (op == 0x66) osize = 16; else if (op == 0x64) use_fs = 1;
+        op = f8(); }
+    if (osize == 16 && ((op >= 0x50 && op <= 0x7F) || (op >= 0xC2 && op <= 0xC3) || op >= 0xE8)
+        && op != 0x69 && op != 0x6B && op != 0xF7 && op != 0xFF && op != 0xF6 && op != 0xFE)
+        die("unsupported 16-bit form of 0x%02x", op);
+    if (op < 0x40 && (op & 7) < 6) {             /* ADD OR ADC SBB AND SUB XOR CMP */
+        int k = op >> 3, form = op & 7, n = (form & 1) ? osize : 8;
+        if (form < 4) {
+            m = modrm();
+            uint32_t a = form < 2 ? rd(m, n) : rg(m.reg, n), b = form < 2 ? rg(m.reg, n) : rd(m, n);
+            v = arith(k, a, b, n);
+            if (k != 7) { if (form < 2) wr(m, v, n); else wg(m.reg, v, n); }
+        } else { v = arith(k, rg(EAX, n), imm(n), n); if (k != 7) wg(EAX, v, n); }
+        return;
+    }
+    if (op >= 0x40 && op <= 0x4F) {              /* INC / DEC leave CF alone */
+        int keep = cf;
+        wg(op & 7, arith(op < 0x48 ? 0 : 5, rg(op & 7, osize), 1, osize), osize); cf = keep; return; }
+    if (op >= 0x50 && op <= 0x57) { push(r[op - 0x50]); return; }
+    if (op >= 0x58 && op <= 0x5F) { v = pop(); r[op - 0x58] = v; return; }
+    if (op >= 0x70 && op <= 0x7F) { v = s8(); if (cond(op & 15)) eip += v; return; }
+    if (op >= 0xB0 && op <= 0xB7) { wg(op & 7, f8(), 8); return; }
+    if (op >= 0xB8 && op <= 0xBF) { wg(op & 7, imm(osize), osize); return; }
+    int n = (op & 1) ? osize : 8;                /* width for paired opcodes */
+    switch (op) {
+    case 0x90: break;
+    case 0x68: push(f32()); break;
+    case 0x6A: push(s8()); break;
+    case 0x69: case 0x6B:
+        m = modrm(); v = op == 0x69 ? imm(osize) : s8(); wg(m.reg, imul(rd(m, osize), v, osize), osize); break;
+    case 0x80: case 0x81: case 0x83:
+        m = modrm(); v = op == 0x81 ? imm(n) : op == 0x83 ? s8() : f8();
+        v = arith(m.reg, rd(m, n), v, n); if (m.reg != 7) wr(m, v, n); break;
+    case 0x84: case 0x85: m = modrm(); arith(4, rd(m, n), rg(m.reg, n), n); break;
+    case 0x86: case 0x87: m = modrm(); v = rd(m, n); wr(m, rg(m.reg, n), n); wg(m.reg, v, n); break;
+    case 0x88: case 0x89: m = modrm(); wr(m, rg(m.reg, n), n); break;
+    case 0x8A: case 0x8B: m = modrm(); wg(m.reg, rd(m, n), n); break;
+    case 0x8D: if (use_fs) die("LEA with FS"); m = modrm(); if (!m.is_mem) die("bad LEA"); wg(m.reg, m.addr, osize); break;
+    case 0x98: wg(EAX, (uint32_t)sx(rg(EAX, osize / 2), osize / 2), osize); break;
+    case 0x99: wg(EDX, sx(rg(EAX, osize), osize) < 0 ? 0xFFFFFFFFu : 0, osize); break;
+    case 0xA0: case 0xA1: v = f32(); if (use_fs) v = fs_addr(v); { ModRM a = { 0, 0, 1, v }; wg(EAX, rd(a, n), n); } break;
+    case 0xA2: case 0xA3: v = f32(); if (use_fs) v = fs_addr(v); { ModRM a = { 0, 0, 1, v }; wr(a, rg(EAX, n), n); } break;
+    case 0xA8: case 0xA9: arith(4, rg(EAX, n), imm(n), n); break;
+    case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
+        m = modrm();
+        int c = op < 0xD0 ? f8() : op < 0xD2 ? 1 : (int)rg(ECX, 8);
+        wr(m, shift(m.reg, rd(m, n), c, n), n); break;
+    }
+    case 0xC2: { uint32_t k = imm(16); eip = pop(); r[ESP] += k; break; }
+    case 0xC3: eip = pop(); break;
+    case 0xC6: case 0xC7: m = modrm(); if (m.reg) die("unsupported C6/C7 form"); wr(m, imm(n), n); break;
+    case 0xC9: r[ESP] = r[EBP]; r[EBP] = pop(); break;
+    case 0xE8: v = f32(); push(eip); eip += v; break;
+    case 0xE9: v = f32(); eip += v; break;
+    case 0xEB: v = s8(); eip += v; break;
+    case 0xF6: case 0xF7: m = modrm(); group3(m, n); break;
+    case 0xFE: case 0xFF:
+        m = modrm();
+        if (m.reg < 2) { int keep = cf; wr(m, arith(m.reg ? 5 : 0, rd(m, n), 1, n), n); cf = keep; break; }
+        if (op == 0xFE || osize == 16) die("unsupported FE/FF form");
+        v = get(m);
+        if (m.reg == 2) { push(eip); eip = v; }
+        else if (m.reg == 4) eip = v;
+        else if (m.reg == 6) push(v);
+        else die("unsupported FF /%d", m.reg);
+        break;
+    case 0x0F: {
+        uint8_t o2 = f8();
+        if (o2 >= 0x80 && o2 <= 0x8F && osize == 32) { v = f32(); if (cond(o2 & 15)) eip += v; }
+        else if (o2 >= 0x40 && o2 <= 0x4F) { m = modrm(); v = rd(m, osize); if (cond(o2 & 15)) wg(m.reg, v, osize); }
+        else if (o2 >= 0x90 && o2 <= 0x9F) { m = modrm(); wr(m, cond(o2 & 15), 8); }
+        else if (o2 == 0xB0 || o2 == 0xB1) {     /* CMPXCHG */
+            int w = o2 == 0xB0 ? 8 : osize; m = modrm(); v = rd(m, w);
+            arith(7, rg(EAX, w), v, w);
+            if (zf) wr(m, rg(m.reg, w), w); else wg(EAX, v, w);
+        }
+        else if (o2 == 0xAF) { m = modrm(); wg(m.reg, imul(rg(m.reg, osize), rd(m, osize), osize), osize); }
+        else if (o2 == 0xB6 || o2 == 0xB7) { m = modrm(); wg(m.reg, rd(m, o2 == 0xB6 ? 8 : 16), osize); }
+        else if (o2 == 0xBE || o2 == 0xBF) {
+            int from = o2 == 0xBE ? 8 : 16; m = modrm(); wg(m.reg, (uint32_t)sx(rd(m, from), from), osize);
+        } else die("unsupported instruction 0x0f 0x%02x", o2);
+        break;
+    }
+    default: die("unsupported instruction 0x%02x", op);
+    }
+}
 static void run(void) {
     for (;;) {
         if (eip >= API_BASE) {
             if (eip - API_BASE >= (uint32_t)napi) die("jump to nowhere");
-            call_api(eip - API_BASE); continue;
-        }
-        at = eip;
-        uint8_t op = f8(); ModRM m; uint32_t v;
-        if (op >= 0x50 && op <= 0x57) { push(r[op - 0x50]); continue; }
-        if (op >= 0x58 && op <= 0x5F) { v = pop(); r[op - 0x58] = v; continue; }
-        if (op >= 0xB8 && op <= 0xBF) { r[op - 0xB8] = f32(); continue; }
-        if (op >= 0x40 && op <= 0x4F) {          /* INC / DEC leave CF alone */
-            int keep = cf;
-            r[op & 7] = arith(op < 0x48 ? 0 : 5, r[op & 7], 1, 32); cf = keep; continue; }
-        if (op >= 0x70 && op <= 0x7F) { v = s8(); if (cond(op & 15)) eip += v; continue; }
-        if (op < 0x40 && (op & 7) == 5) { alu(op >> 3, r[EAX], f32(), NULL, EAX); continue; }
-        switch (op) {
-        case 0xA1: r[EAX] = rd32(f32()); break;             /* MOV EAX, [addr] */
-        case 0xA3: wr32(f32(), r[EAX]); break;
-        case 0x0F: {
-            uint8_t o2 = f8();
-            if (o2 >= 0x80 && o2 <= 0x8F) { v = f32(); if (cond(o2 & 15)) eip += v; }
-            else if (o2 >= 0x40 && o2 <= 0x4F) { m = modrm(); v = get(m); if (cond(o2 & 15)) r[m.reg] = v; }
-            else if (o2 >= 0x90 && o2 <= 0x9F) {
-                m = modrm(); uint8_t b = cond(o2 & 15);
-                if (m.is_mem) *ptr(m.addr, 1) = b;
-                else { int sh = m.rm > 3 ? 8 : 0; r[m.rm & 3] = (r[m.rm & 3] & ~(0xFFu << sh)) | ((uint32_t)b << sh); }
-            } else die("unsupported instruction 0x0f 0x%02x", o2);
-            break;
-        }
-        case 0x90: break;
-        case 0x3C: arith(7, r[EAX], f8(), 8); break;                 /* CMP AL, imm8 */
-        case 0x8A: {                                             /* MOV r8, r/m8 */
-            m = modrm();
-            uint8_t b = m.is_mem ? *ptr(m.addr, 1) : (uint8_t)(r[m.rm & 3] >> (m.rm > 3 ? 8 : 0));
-            int sh = m.reg > 3 ? 8 : 0;
-            r[m.reg & 3] = (r[m.reg & 3] & ~(0xFFu << sh)) | ((uint32_t)b << sh);
-            break;
-        }
-        case 0x68: push(f32()); break;
-        case 0x6A: push(s8()); break;
-        case 0x89: m = modrm(); set(m, r[m.reg]); break;
-        case 0x8B: m = modrm(); r[m.reg] = get(m); break;
-        case 0x8D: m = modrm(); if (!m.is_mem) die("bad LEA"); r[m.reg] = m.addr; break;
-        case 0xC7: m = modrm(); if (m.reg) die("unsupported C7 /%d", m.reg); set(m, f32()); break;
-        case 0x01: case 0x09: case 0x11: case 0x19: case 0x21: case 0x29: case 0x31: case 0x39:
-            m = modrm(); alu(op >> 3, get(m), r[m.reg], &m, 0); break;
-        case 0x03: case 0x0B: case 0x13: case 0x1B: case 0x23: case 0x2B: case 0x33: case 0x3B:
-            m = modrm(); alu(op >> 3, r[m.reg], get(m), NULL, m.reg); break;
-        case 0x81: case 0x83:
-            m = modrm(); v = op == 0x81 ? f32() : s8(); alu(m.reg, get(m), v, &m, 0); break;
-        case 0x85: m = modrm(); arith(4, get(m), r[m.reg], 32); break;
-        case 0xEB: v = s8(); eip += v; break;
-        case 0xE9: v = f32(); eip += v; break;
-        case 0xE8: v = f32(); push(eip); eip += v; break;
-        case 0xC3: eip = pop(); break;
-        case 0xC9: r[ESP] = r[EBP]; r[EBP] = pop(); break;
-        case 0xFF:
-            m = modrm(); v = get(m);
-            if (m.reg == 2) { push(eip); eip = v; }
-            else if (m.reg == 4) eip = v;
-            else if (m.reg == 6) push(v);
-            else die("unsupported FF /%d", m.reg);
-            break;
-        default: die("unsupported instruction 0x%02x", op);
-        }
+            call_api(eip - API_BASE);
+        } else step();
     }
 }
 
