@@ -1,11 +1,13 @@
 /* Tiny PE32 loader + x86 interpreter. Unknown things stop with a message. */
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -368,6 +370,9 @@ static uint32_t format(int s, const char *f, uint32_t va) {
             const char *x = a ? str(a) : "(null)";
             if (k == 1) { if (!stream_put(s, x, strlen(x))) return (uint32_t)-1; total += strlen(x); continue; }
             n = snprintf(out, sizeof out, spec, x);
+        } else if (c && strchr("fFeEgG", c)) {
+            double d; memcpy(&d, ptr(va, 8), 8); va += 8;
+            n = snprintf(out, sizeof out, spec, d);
         } else die("unsupported printf format %%%c", c);
         if (n >= (int)sizeof out) die("printf field too long");
         if (!stream_put(s, out, n)) return (uint32_t)-1;
@@ -491,9 +496,63 @@ static void crt_init(void) {
     for (int i = 0; i < 3; i++) { streams[i].at = iob_at + 32 * i; streams[i].handle = i + 1; }
 }
 
+/* ---- router: requests to open things are handed to the app ---- */
+static unsigned calls[MAX_API];
+static void report(void) {
+    for (int i = 0; i < napi; i++)
+        if (calls[i]) fprintf(stderr, "\001CALL\t%s\t%u\n", api[i], calls[i]);
+}
+static int has_end(const char *s, const char *end) {
+    size_t a = strlen(s), b = strlen(end);
+    return a >= b && !strcasecmp(s + a - b, end);
+}
+static void unquote(char *out, size_t size, const char *s, size_t n) {
+    if (n && *s == '"') { s++; n--; if (n && s[n - 1] == '"') n--; }
+    if (n >= size) die("command line too long");
+    memcpy(out, s, n); out[n] = 0;
+}
+static int is_notepad(const char *p) {
+    const char *leaf = strrchr(p, '\\'); leaf = leaf ? leaf + 1 : p;
+    return !strcasecmp(leaf, "notepad") || !strcasecmp(leaf, "notepad.exe");
+}
+/* 33 = handed over, 2 = not found, 5 = refused */
+static uint32_t open_in_app(const char *kind, const char *path) {
+    if (!ui) return 2;                            /* no screens in a terminal */
+    if (*path) {
+        uint32_t h = open_file(path, 0x80000000u, 3);   /* sandbox rules and your policy apply */
+        if (h == 0xFFFFFFFFu) return last_error == 2 ? 2 : 5;
+        int i = file_slot(h);
+        if (i >= 0) { close(files[i].fd - 1); files[i].fd = 0; }
+    }
+    fprintf(stderr, "\001OPEN\t%s\t%s\n", kind, path);
+    return 33;
+}
+static uint32_t win_exec(const char *cmd) {
+    char prog[512], rest[512];
+    size_t n = *cmd == '"' ? strcspn(cmd + 1, "\"") + 2 : strcspn(cmd, " ");
+    if (n > strlen(cmd)) n = strlen(cmd);
+    unquote(prog, sizeof prog, cmd, n);
+    const char *a = cmd + n + strspn(cmd + n, " ");
+    unquote(rest, sizeof rest, a, strlen(a));
+    return is_notepad(prog) ? open_in_app("note", rest) : 2;
+}
+static uint32_t shell_open(const char *file, const char *params) {
+    for (const char *c = file; *c; c++) if ((unsigned char)*c < 32) return 2;
+    if (!strncasecmp(file, "http://", 7) || !strncasecmp(file, "https://", 8) || !strncasecmp(file, "mailto:", 7)) {
+        if (!ui) return 2;
+        fprintf(stderr, "\001URL\t%s\n", file);   /* the app asks before opening */
+        return 33;
+    }
+    if (is_notepad(file)) { char p[512]; unquote(p, sizeof p, params, strlen(params)); return open_in_app("note", p); }
+    if (has_end(file, ".htm") || has_end(file, ".html")) return open_in_app("html", file);
+    if (has_end(file, ".txt")) return open_in_app("note", file);
+    return 31;                                    /* no program for this type */
+}
+
 static void call_api(int id) {
     const char *n = api[id];
     uint32_t ret = pop(), result; int args;
+    calls[id]++;
     if (crt(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (!strcmp(n, "GetStdHandle")) {
         uint32_t which = arg(0); args = 1;
@@ -546,6 +605,10 @@ static void call_api(int id) {
     else if (!strcmp(n, "GetCurrentDirectoryA")) {       /* the sandbox root */
         args = 2; result = 4;
         if (arg(0) >= 4) { memcpy(ptr(arg(1), 4), "C:\\", 4); result = 3; }
+    } else if (!strcmp(n, "WinExec")) {
+        args = 2; result = win_exec(str(arg(0)));
+    } else if (!strcmp(n, "ShellExecuteA")) {
+        args = 6; result = shell_open(str(arg(2)), arg(3) ? str(arg(3)) : "");
     } else if (!strcmp(n, "GetLastError")) { args = 0; result = last_error; }
     else if (!strcmp(n, "ExitProcess")) exit((int)arg(0));
     else die("unsupported API %s", n);
@@ -696,6 +759,139 @@ static void group3(ModRM m, int n) {             /* TEST NOT NEG MUL IMUL DIV ID
     if (n == 8) wg(4, rem, 8); else wg(EDX, rem, n);
 }
 
+/* ---- x87 floating point, held as double (real x87 keeps more bits) ---- */
+static double st[8]; static int ftop; static uint16_t fcc, fcw = 0x37F;
+#define ST(i) st[(ftop + (i)) & 7]
+static void fpush(double v) { ftop = (ftop - 1) & 7; st[ftop] = v; }
+static void fpop(void) { ftop = (ftop + 1) & 7; }
+static double fround(double v) {
+    switch ((fcw >> 10) & 3) { case 0: return rint(v); case 1: return floor(v); case 2: return ceil(v); }
+    return trunc(v);
+}
+static void fcompare(double a, double b) {
+    fcc = (a != a || b != b) ? 0x4500 : a < b ? 0x100 : a == b ? 0x4000 : 0;
+}
+static void fcomi_flags(double a, double b) {
+    int un = a != a || b != b;
+    zf = un || a == b; pf = un; cf = un || a < b; of = sf = 0;
+}
+static double fop(int k, double a, double b) {
+    switch (k) { case 0: return a + b; case 1: return a * b; case 4: return a - b;
+                 case 5: return b - a; case 6: return a / b; default: return b / a; }
+}
+static void store_int(uint32_t at_, double v, int bytes) {
+    double lim = ldexp(1.0, bytes * 8 - 1);
+    int64_t x = (v == v && v >= -lim && v < lim) ? (int64_t)v : bytes == 8 ? INT64_MIN : -(int64_t)lim;
+    memcpy(ptr(at_, bytes), &x, bytes);
+}
+static double load_int(uint32_t a, int bytes) {
+    int64_t x = 0; memcpy(&x, ptr(a, bytes), bytes);
+    return bytes == 2 ? (double)(int16_t)x : bytes == 4 ? (double)(int32_t)x : (double)x;
+}
+static double load80(uint32_t a) {
+    uint64_t m; uint16_t se; memcpy(&m, ptr(a, 10), 8); memcpy(&se, ptr(a + 8, 2), 2);
+    int e = se & 0x7FFF;
+    double v = e == 0x7FFF ? ((m << 1) ? NAN : INFINITY) : ldexp((double)m, e - 16446);
+    return (se & 0x8000) ? -v : v;
+}
+static void store80(uint32_t a, double v) {
+    uint16_t se = signbit(v) ? 0x8000 : 0; uint64_t m = 0; int e;
+    if (v != v) { se |= 0x7FFF; m = 0xC000000000000000ull; }
+    else if (isinf(v)) { se |= 0x7FFF; m = 0x8000000000000000ull; }
+    else if (v != 0) { double f = frexp(fabs(v), &e); m = (uint64_t)ldexp(f, 64); se |= e + 16382; }
+    memcpy(ptr(a, 10), &m, 8); memcpy(ptr(a + 8, 2), &se, 2);
+}
+static void arith_st(int k, double v) {          /* D8/DA/DC/DE with a memory operand */
+    if (k == 2 || k == 3) { fcompare(ST(0), v); if (k == 3) fpop(); }
+    else ST(0) = fop(k, ST(0), v);
+}
+static void fpu(int op) {
+    uint8_t b = *ptr(eip, 1);
+    if (b < 0xC0) {
+        ModRM m = modrm(); uint32_t a = m.addr; int k = m.reg; float f; double d;
+        switch (op) {
+        case 0xD8: memcpy(&f, ptr(a, 4), 4); arith_st(k, f); return;
+        case 0xDC: memcpy(&d, ptr(a, 8), 8); arith_st(k, d); return;
+        case 0xDA: arith_st(k, load_int(a, 4)); return;
+        case 0xDE: arith_st(k, load_int(a, 2)); return;
+        case 0xD9:
+            if (k == 0) { memcpy(&f, ptr(a, 4), 4); fpush(f); return; }
+            if (k == 2 || k == 3) { f = ST(0); memcpy(ptr(a, 4), &f, 4); if (k == 3) fpop(); return; }
+            if (k == 5) { memcpy(&fcw, ptr(a, 2), 2); return; }
+            if (k == 7) { memcpy(ptr(a, 2), &fcw, 2); return; }
+            break;
+        case 0xDD:
+            if (k == 0) { memcpy(&d, ptr(a, 8), 8); fpush(d); return; }
+            if (k == 1) { store_int(a, trunc(ST(0)), 8); fpop(); return; }
+            if (k == 2 || k == 3) { d = ST(0); memcpy(ptr(a, 8), &d, 8); if (k == 3) fpop(); return; }
+            if (k == 7) { uint16_t w = fcc | ftop << 11; memcpy(ptr(a, 2), &w, 2); return; }
+            break;
+        case 0xDB: case 0xDF: {
+            int bytes = op == 0xDB ? 4 : 2;
+            if (k == 0) { fpush(load_int(a, bytes)); return; }
+            if (k >= 1 && k <= 3) { store_int(a, k == 1 ? trunc(ST(0)) : fround(ST(0)), bytes); if (k != 2) fpop(); return; }
+            if (op == 0xDF && k == 5) { fpush(load_int(a, 8)); return; }
+            if (op == 0xDF && k == 7) { store_int(a, fround(ST(0)), 8); fpop(); return; }
+            if (op == 0xDB && k == 5) { fpush(load80(a)); return; }
+            if (op == 0xDB && k == 7) { store80(a, ST(0)); fpop(); return; }
+            break;
+        }
+        }
+        die("unsupported floating point instruction %02x /%d", op, k);
+    }
+    eip++;
+    int i = b & 7, g = (b >> 3) & 7;
+    if (op == 0xD8) { arith_st(g, ST(i)); return; }
+    if (op == 0xDC || op == 0xDE) {
+        if (op == 0xDE && b == 0xD9) { fcompare(ST(0), ST(1)); fpop(); fpop(); return; }
+        if (g != 2 && g != 3) {
+            int k = g >= 4 ? g ^ 1 : g;          /* sub/div are swapped in this form */
+            ST(i) = fop(k, ST(i), ST(0)); if (op == 0xDE) fpop(); return;
+        }
+    }
+    if (op == 0xD9) {
+        if (g == 0) { double v = ST(i); fpush(v); return; }
+        if (g == 1) { double v = ST(i); ST(i) = ST(0); ST(0) = v; return; }
+        const double k[] = {1.0, 3.321928094887362, 1.4426950408889634, 3.141592653589793,
+                            0.3010299956639812, 0.6931471805599453, 0.0};
+        if (b >= 0xE8 && b <= 0xEE) { fpush(k[b - 0xE8]); return; }
+        switch (b) {
+        case 0xD0: return;
+        case 0xE0: ST(0) = -ST(0); return;
+        case 0xE1: ST(0) = fabs(ST(0)); return;
+        case 0xE4: fcompare(ST(0), 0.0); return;
+        case 0xE5: {                             /* FXAM */
+            int c = fpclassify(ST(0));
+            fcc = c == FP_NAN ? 0x100 : c == FP_INFINITE ? 0x500 : c == FP_ZERO ? 0x4000 : c == FP_SUBNORMAL ? 0x4400 : 0x400;
+            if (signbit(ST(0))) fcc |= 0x200;
+            return;
+        }
+        case 0xFA: ST(0) = sqrt(ST(0)); return;
+        case 0xFC: ST(0) = fround(ST(0)); return;
+        case 0xFE: ST(0) = sin(ST(0)); fcc &= ~0x400; return;
+        case 0xFF: ST(0) = cos(ST(0)); fcc &= ~0x400; return;
+        }
+    }
+    if ((op == 0xDA || op == 0xDB) && g < 4) {   /* FCMOVcc */
+        int c = g == 0 ? cf : g == 1 ? zf : g == 2 ? cf || zf : pf;
+        if (op == 0xDB) c = !c;
+        if (c) ST(0) = ST(i);
+        return;
+    }
+    if (op == 0xDA && b == 0xE9) { fcompare(ST(0), ST(1)); fpop(); fpop(); return; }
+    if (op == 0xDB && b == 0xE2) { return; }
+    if (op == 0xDB && b == 0xE3) { fcw = 0x37F; fcc = 0; ftop = 0; return; }
+    if (op == 0xDB && (g == 5 || g == 6)) { fcomi_flags(ST(0), ST(i)); return; }
+    if (op == 0xDF && (g == 5 || g == 6)) { fcomi_flags(ST(0), ST(i)); fpop(); return; }
+    if (op == 0xDF && b == 0xE0) { wg(EAX, fcc | ftop << 11, 16); return; }
+    if (op == 0xDD) {
+        if (g == 0) return;
+        if (g == 2 || g == 3) { ST(i) = ST(0); if (g == 3) fpop(); return; }
+        if (g == 4 || g == 5) { fcompare(ST(0), ST(i)); if (g == 5) fpop(); return; }
+    }
+    die("unsupported floating point instruction %02x %02x", op, b);
+}
+
 static void step(void) {
     at = eip;
     uint8_t op = f8(); ModRM m; uint32_t v; int osize = 32, rep = 0;
@@ -742,7 +938,9 @@ static void step(void) {
         return;
     }
     switch (op) {
-    case 0xDB: if (f8() != 0xE3) die("floating point is not supported yet"); break;   /* FNINIT */
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: fpu(op); break;
+    case 0x9B: break;                            /* FWAIT */
+    case 0x9E: v = rg(4, 8); sf = v >> 7 & 1; zf = v >> 6 & 1; pf = v >> 2 & 1; cf = v & 1; break;   /* SAHF */
     case 0x90: break;
     case 0xFC: break;                            /* CLD: already forward */
     case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
@@ -798,6 +996,33 @@ static void step(void) {
             if (zf) wr(m, rg(m.reg, w), w); else wg(EAX, v, w);
         }
         else if (o2 == 0x1F) { use_fs = 0; m = modrm(); }          /* multi-byte NOP */
+        else if (o2 == 0xBC || o2 == 0xBD) {     /* BSF, BSR */
+            m = modrm(); v = rd(m, osize); zf = !v;
+            if (v) wg(m.reg, o2 == 0xBC ? __builtin_ctz(v) : 31 - __builtin_clz(v), osize);
+        }
+        else if (o2 == 0xA3 || o2 == 0xAB || o2 == 0xB3 || o2 == 0xBB || o2 == 0xBA) {   /* BT BTS BTR BTC */
+            m = modrm(); int k = o2 == 0xBA ? m.reg - 4 : (o2 >> 3) - 0x14;
+            uint32_t bit = o2 == 0xBA ? f8() : rg(m.reg, osize);
+            if (k < 0 || k > 3) die("bad bit instruction");
+            if (m.is_mem && o2 != 0xBA) m.addr += ((int32_t)sx(bit, osize) >> (osize == 32 ? 5 : 4)) * (osize / 8);
+            bit &= osize - 1; v = rd(m, osize); cf = (v >> bit) & 1;
+            if (k) wr(m, k == 1 ? v | 1u << bit : k == 2 ? v & ~(1u << bit) : v ^ 1u << bit, osize);
+        }
+        else if (o2 == 0xA4 || o2 == 0xA5 || o2 == 0xAC || o2 == 0xAD) {                 /* SHLD, SHRD */
+            m = modrm(); int c = ((o2 & 1) ? rg(ECX, 8) : f8()) & 31;
+            if (osize != 32) die("16-bit SHLD/SHRD is not supported");
+            if (c) {
+                uint32_t x = rd(m, 32), y = r[m.reg], res;
+                if (o2 < 0xAC) { res = x << c | y >> (32 - c); cf = x >> (32 - c) & 1; }
+                else { res = x >> c | y << (32 - c); cf = x >> (c - 1) & 1; }
+                of = (res ^ x) >> 31; result_flags(res, 32); wr(m, res, 32);
+            }
+        }
+        else if (o2 >= 0xC8 && o2 <= 0xCF) r[o2 & 7] = __builtin_bswap32(r[o2 & 7]);
+        else if (o2 == 0xC0 || o2 == 0xC1) {     /* XADD */
+            int w = o2 == 0xC0 ? 8 : osize; m = modrm(); v = rd(m, w);
+            uint32_t total = arith(0, v, rg(m.reg, w), w); wg(m.reg, v, w); wr(m, total, w);
+        }
         else if (o2 == 0xAF) { m = modrm(); wg(m.reg, imul(rg(m.reg, osize), rd(m, osize), osize), osize); }
         else if (o2 == 0xB6 || o2 == 0xB7) { m = modrm(); wg(m.reg, rd(m, o2 == 0xB6 ? 8 : 16), osize); }
         else if (o2 == 0xBE || o2 == 0xBF) {
@@ -818,5 +1043,6 @@ int main(int argc, char **argv) {
     else if (argc != 2) {
         fprintf(stderr, "usage: %s [--files=allow|ask|block] program.exe\n", argv[0]); return 1; }
     ui = getenv("EXE_UI") != NULL;
+    if (ui) atexit(report);
     load(prog); run(); return 0;
 }
