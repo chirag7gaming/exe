@@ -411,6 +411,13 @@ static int crt(const char *n, uint32_t *out) {
     else if (!strcmp(n, "__p__fmode")) v = fmode_at;
     else if (!strcmp(n, "__p__commode")) v = commode_at;
     else if (!strcmp(n, "_errno")) v = errno_at;
+    else if (!strcmp(n, "__p__acmdln")) {                 /* the command line: just the program */
+        static uint32_t at_;
+        if (!at_) { at_ = heap(4); wr32(at_, dup_str(prog_name)); }
+        v = at_;
+    }
+    else if (!strcmp(n, "_ismbblead")) v = 0;
+    else if (!strcmp(n, "_ismbcspace")) v = arg(0) == ' ' || (arg(0) >= 9 && arg(0) <= 13);
     else if (!strcmp(n, "__getmainargs")) {
         uint32_t argv = heap(8), env = heap(4);
         wr32(argv, dup_str(prog_name)); wr32(argv + 4, 0); wr32(env, 0);
@@ -549,10 +556,150 @@ static uint32_t shell_open(const char *file, const char *params) {
     return 31;                                    /* no program for this type */
 }
 
+/* ---- windows: the app draws them, the engine keeps the Windows behaviour ---- */
+#define MAX_WIN 64
+#define H_WIN 0x10000u
+static struct { int used, kind, visible; uint32_t parent, proc, id; } wins[MAX_WIN];
+static struct { char name[64]; uint32_t proc; } classes[16];
+static struct { uint32_t h, msg, wp, lp; } queue[32];
+static int nclass, qlen, quitting;
+static uint32_t quit_code;
+static int win_index(uint32_t h) {
+    uint32_t i = h - H_WIN;
+    return i < MAX_WIN && wins[i].used ? (int)i : -1;
+}
+static uint32_t send_message(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
+    int i = win_index(h);
+    if (i < 0 || !wins[i].proc) return 0;
+    uint32_t sp = r[ESP];
+    push(lp); push(wp); push(msg); push(h);
+    call_guest(wins[i].proc);
+    r[ESP] = sp;
+    return r[EAX];
+}
+static void post(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (qlen == 32) return;
+    queue[qlen].h = h; queue[qlen].msg = msg; queue[qlen].wp = wp; queue[qlen++].lp = lp;
+}
+static void destroy(uint32_t h) {
+    int i = win_index(h);
+    if (i < 0) return;
+    send_message(h, 2 /* WM_DESTROY */, 0, 0);
+    for (int k = 0; k < MAX_WIN; k++) if (wins[k].used && wins[k].parent == h) destroy(H_WIN + k);
+    wins[i].used = 0;
+    fprintf(stderr, "\001WIN\tdel\t%u\n", H_WIN + i);
+}
+static uint32_t register_class(uint32_t proc, uint32_t name) {
+    if (nclass == 16) { last_error = 8; return 0; }
+    snprintf(classes[nclass].name, 64, "%s", str(name));
+    classes[nclass].proc = proc;
+    return 0xC000 + nclass++;
+}
+static uint32_t create_window(void) {
+    uint32_t cls = arg(1), text = arg(2), style = arg(3), parent = arg(8), id = arg(9), param = arg(11);
+    int x = (int)arg(4), y = (int)arg(5), w = (int)arg(6), h = (int)arg(7), i = 0, kind = 0;
+    uint32_t proc = 0;
+    if (!ui) { last_error = 1400; fputs("engine: windows need the app\n", stderr); return 0; }
+    const char *name = cls > 0xFFFF ? str(cls) : NULL;
+    for (int k = 0; k < nclass; k++)
+        if (name ? !strcasecmp(name, classes[k].name) : cls == 0xC000u + k) { kind = 'w'; proc = classes[k].proc; }
+    if (!kind && name && !strcasecmp(name, "BUTTON")) {
+        if ((style & 15) > 1) { fputs("engine: only push buttons are supported\n", stderr); last_error = 50; return 0; }
+        kind = 'b';
+    }
+    if (!kind && name && !strcasecmp(name, "STATIC")) kind = 's';
+    if (!kind) { fprintf(stderr, "engine: window class %s is not supported\n", name ? name : "(atom)"); last_error = 1407; return 0; }
+    while (i < MAX_WIN && wins[i].used) i++;
+    if (i == MAX_WIN) { last_error = 8; return 0; }
+    if (x == INT32_MIN) x = y = 20;
+    if (w == INT32_MIN) { w = 320; h = 240; }
+    wins[i].used = 1; wins[i].kind = kind; wins[i].parent = parent; wins[i].proc = proc; wins[i].id = id;
+    wins[i].visible = (style & 0x10000000u) != 0;         /* WS_VISIBLE */
+    uint32_t hwnd = H_WIN + i;
+    fprintf(stderr, "\001WIN\tnew\t%u\t%u\t%c\t%d\t%d\t%d\t%d\t%d\t", hwnd, parent, kind, x, y, w, h, wins[i].visible);
+    if (text) show(stderr, str(text));
+    fputc('\n', stderr);
+    if (proc) {                                           /* WM_CREATE with its CREATESTRUCT */
+        uint32_t cs = heap(48);
+        if (!cs) die("out of memory");
+        uint32_t v[12] = { param, arg(10), id, parent, (uint32_t)h, (uint32_t)w, (uint32_t)y, (uint32_t)x, style, text, cls, arg(0) };
+        for (int k = 0; k < 12; k++) wr32(cs + 4 * k, v[k]);
+        uint32_t res = send_message(hwnd, 1, 0, cs);
+        heap_free(cs);
+        if (res == 0xFFFFFFFFu) { destroy(hwnd); return 0; }
+    }
+    return hwnd;
+}
+/* waits for a click or a close from the app; other input is kept for the program */
+static void wait_event(void) {
+    char line[512], c; size_t n = 0;
+    fflush(NULL);
+    while (read(0, &c, 1) == 1) {
+        if (n < sizeof line - 1) line[n++] = c;
+        if (c != '\n') continue;
+        line[n] = 0;
+        if (line[0] == 2 && (line[1] == 'c' || line[1] == 'x')) {
+            uint32_t h = strtoul(line + 2, NULL, 10); int i = win_index(h);
+            if (i < 0) { n = 0; continue; }
+            if (line[1] == 'x') post(h, 0x10 /* WM_CLOSE */, 0, 0);
+            else post(wins[i].parent, 0x111 /* WM_COMMAND */, wins[i].id & 0xFFFF, h);
+            return;
+        }
+        if (n <= sizeof stash - sn) { memcpy(stash + sn, line, n); sn += n; }
+        n = 0;
+    }
+    die("the app stopped sending window events");
+}
+static int user32(const char *n, uint32_t *result) {      /* stdcall: pops its own arguments */
+    int args; uint32_t v = 0;
+    if (!strcmp(n, "RegisterClassA")) { args = 1; v = register_class(rd32(arg(0) + 4), rd32(arg(0) + 36)); }
+    else if (!strcmp(n, "RegisterClassExA")) { args = 1; v = register_class(rd32(arg(0) + 8), rd32(arg(0) + 40)); }
+    else if (!strcmp(n, "CreateWindowExA")) { args = 12; v = create_window(); }
+    else if (!strcmp(n, "ShowWindow")) {
+        int i = win_index(arg(0)); args = 2;
+        if (i >= 0) { v = wins[i].visible; wins[i].visible = arg(1) != 0;
+                      fprintf(stderr, "\001WIN\tshow\t%u\t%d\n", arg(0), wins[i].visible); }
+    }
+    else if (!strcmp(n, "UpdateWindow")) { args = 1; v = win_index(arg(0)) >= 0; }
+    else if (!strcmp(n, "SetWindowTextA")) {
+        args = 2; v = win_index(arg(0)) >= 0;
+        if (v) { fprintf(stderr, "\001WIN\ttext\t%u\t", arg(0)); show(stderr, str(arg(1))); fputc('\n', stderr); }
+        else last_error = 1400;
+    }
+    else if (!strcmp(n, "GetDlgItem")) {
+        args = 2;
+        for (int k = 0; k < MAX_WIN; k++) if (wins[k].used && wins[k].parent == arg(0) && wins[k].id == arg(1)) v = H_WIN + k;
+    }
+    else if (!strcmp(n, "GetMessageA")) {
+        args = 4;
+        while (!qlen && !quitting) wait_event();
+        uint32_t m = arg(0);
+        memset(ptr(m, 28), 0, 28);
+        if (qlen) {
+            wr32(m, queue[0].h); wr32(m + 4, queue[0].msg); wr32(m + 8, queue[0].wp); wr32(m + 12, queue[0].lp);
+            memmove(queue, queue + 1, --qlen * sizeof queue[0]); v = 1;
+        } else { wr32(m + 4, 0x12 /* WM_QUIT */); wr32(m + 8, quit_code); quitting = 0; }
+    }
+    else if (!strcmp(n, "TranslateMessage")) args = 1;    /* no keyboard messages */
+    else if (!strcmp(n, "DispatchMessageA")) {
+        uint32_t m = arg(0); args = 1;
+        v = send_message(rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12));
+    }
+    else if (!strcmp(n, "DefWindowProcA")) { args = 4; if (arg(1) == 0x10) destroy(arg(0)); }
+    else if (!strcmp(n, "DestroyWindow")) { args = 1; v = win_index(arg(0)) >= 0; destroy(arg(0)); }
+    else if (!strcmp(n, "PostQuitMessage")) { args = 1; quitting = 1; quit_code = arg(0); }
+    else if (!strcmp(n, "GetStartupInfoA")) { args = 1; memset(ptr(arg(0), 68), 0, 68); wr32(arg(0), 68); }
+    else if (!strcmp(n, "LoadCursorA") || !strcmp(n, "LoadIconA")) { args = 2; v = 1; }   /* the app draws its own */
+    else if (!strcmp(n, "GetStockObject")) { args = 1; v = 1; }
+    else return 0;
+    r[ESP] += 4 * args; *result = v; return 1;
+}
+
 static void call_api(int id) {
     const char *n = api[id];
     uint32_t ret = pop(), result; int args;
     calls[id]++;
+    if (user32(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (crt(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (!strcmp(n, "GetStdHandle")) {
         uint32_t which = arg(0); args = 1;
