@@ -264,9 +264,235 @@ static uint32_t message_box(uint32_t text, uint32_t title, uint32_t type) {
     fclose(t);
     return res;
 }
+/* ---- C runtime (msvcrt): cdecl, so the caller removes the arguments ---- */
+#define SENTINEL 0xEFFFFFF0u
+#define HEAP_LO (4u << 20)
+#define HEAP_HI (12u << 20)
+static void step(void);
+static void call_api(int id);
+static void run_until(uint32_t stop) {
+    while (eip != stop) {
+        if (eip >= API_BASE) {
+            if (eip - API_BASE >= (uint32_t)napi) die("jump to nowhere");
+            call_api(eip - API_BASE);
+        } else step();
+    }
+}
+/* run one of the program's own functions, then come back */
+static void call_guest(uint32_t fn) {
+    uint32_t keep = eip, sp = r[ESP];
+    push(SENTINEL); eip = fn; run_until(SENTINEL);
+    eip = keep; r[ESP] = sp;
+}
+/* first-fit heap; each block is [size | used bit][4 spare][data] */
+static uint32_t heap(uint32_t n) {
+    if (n > HEAP_HI - HEAP_LO) return 0;
+    uint32_t need = ((n + 7) & ~7u) + 8, p = base + HEAP_LO;
+    while (p < base + HEAP_HI) {
+        uint32_t h = rd32(p), size = h & ~1u;
+        if (!(h & 1)) {
+            while (p + size < base + HEAP_HI && !(rd32(p + size) & 1)) size += rd32(p + size);
+            if (size >= need) {
+                if (size - need >= 16) { wr32(p + need, size - need); size = need; }
+                wr32(p, size | 1); return p + 8;
+            }
+            wr32(p, size);
+        }
+        p += size;
+    }
+    return 0;
+}
+static void heap_free(uint32_t a) {
+    if (!a) return;
+    if (a < base + HEAP_LO + 8 || a >= base + HEAP_HI || !(rd32(a - 8) & 1)) die("bad free(0x%08x)", a);
+    wr32(a - 8, rd32(a - 8) & ~1u);
+}
+static uint32_t dup_str(const char *s) {
+    uint32_t n = strlen(s) + 1, a = heap(n);
+    if (!a) die("out of memory");
+    memcpy(ptr(a, n), s, n); return a;
+}
+static uint32_t errno_at, fmode_at, commode_at, iob_at, atexit_fn[64], exit_filter;
+static int natexit;
+static char prog_name[256];
+/* streams: 0..2 are stdin, stdout, stderr (_iob); the rest come from fopen */
+static struct { uint32_t at, handle; int binary; } streams[3 + MAX_FILES];
+static int stream_of(uint32_t a) {
+    for (int i = 0; i < 3 + MAX_FILES; i++) if (a && streams[i].at == a) return i;
+    die("unknown FILE pointer 0x%08x", a); return 0;
+}
+static int stream_put(int s, const char *p, uint32_t n) {
+    uint32_t h = streams[s].handle;
+    for (uint32_t i = 0; i < n; i++) {
+        char two[2] = { '\r', p[i] };                       /* text mode: \n -> \r\n */
+        int nl = p[i] == '\n' && !streams[s].binary;
+        const char *from = nl ? two : p + i; size_t len = nl ? 2 : 1;
+        if (h == 2 || h == 3) { if (fwrite(from, 1, len, h == 2 || ui ? stdout : stderr) != len) return 0; }
+        else if (file_slot(h) < 0 || !(files[file_slot(h)].access & 2)
+                 || write(files[file_slot(h)].fd - 1, from, len) != (ssize_t)len) return 0;
+    }
+    fflush(NULL);
+    return 1;
+}
+static int stream_get(int s) {                              /* one byte, or -1 */
+    uint32_t h = streams[s].handle; char c; ssize_t k;
+    do {
+        if (h == 1) k = next_byte(&c);
+        else if (file_slot(h) >= 0 && (files[file_slot(h)].access & 1)) k = read(files[file_slot(h)].fd - 1, &c, 1);
+        else return -1;
+    } while (k == 1 && c == '\r' && !streams[s].binary);
+    return k == 1 ? (unsigned char)c : -1;
+}
+/* printf: integers, characters and strings; floating point is not done yet */
+static uint32_t format(int s, const char *f, uint32_t va) {
+    uint32_t total = 0;
+    while (*f) {
+        if (*f != '%') { if (!stream_put(s, f, 1)) return (uint32_t)-1; f++; total++; continue; }
+        char spec[32] = "%", out[1100]; int k = 1, width = -1, prec = -1;
+        f++;
+        while (*f && strchr("-+ #0", *f) && k < 6) spec[k++] = *f++;
+        if (*f == '*') { width = (int)rd32(va); va += 4; f++; } else if (*f >= '0' && *f <= '9') width = (int)strtol(f, (char **)&f, 10);
+        if (*f == '.') { f++; if (*f == '*') { prec = (int)rd32(va); va += 4; f++; } else prec = (int)strtol(f, (char **)&f, 10); }
+        while (*f == 'l' || *f == 'h') { if (f[0] == 'l' && f[1] == 'l') die("64-bit printf is not supported"); f++; }
+        if (width > 512 || prec > 512 || width < -512) die("printf width too large");
+        if (width != -1) k += snprintf(spec + k, sizeof spec - k, "%d", width);
+        if (prec >= 0) k += snprintf(spec + k, sizeof spec - k, ".%d", prec);
+        char c = *f++; spec[k] = c; spec[k + 1] = 0;
+        int n;
+        if (c == '%') n = snprintf(out, sizeof out, "%%");
+        else if (c && strchr("diuxXoc", c)) { n = snprintf(out, sizeof out, spec, rd32(va)); va += 4; }
+        else if (c == 's') {
+            uint32_t a = rd32(va); va += 4;
+            const char *x = a ? str(a) : "(null)";
+            if (k == 1) { if (!stream_put(s, x, strlen(x))) return (uint32_t)-1; total += strlen(x); continue; }
+            n = snprintf(out, sizeof out, spec, x);
+        } else die("unsupported printf format %%%c", c);
+        if (n >= (int)sizeof out) die("printf field too long");
+        if (!stream_put(s, out, n)) return (uint32_t)-1;
+        total += n;
+    }
+    return total;
+}
+static void quit(int code) {
+    while (natexit) call_guest(atexit_fn[--natexit]);
+    fflush(NULL); exit(code);
+}
+static uint32_t c_fopen(const char *name, const char *mode) {
+    int plus = strchr(mode, '+') != NULL, s = 3;
+    uint32_t access, how;
+    if (mode[0] == 'r') { access = 0x80000000u | (plus ? 0x40000000u : 0); how = 3; }
+    else if (mode[0] == 'w') { access = 0x40000000u | (plus ? 0x80000000u : 0); how = 2; }
+    else if (mode[0] == 'a') { access = 0x40000000u | (plus ? 0x80000000u : 0); how = 4; }
+    else { wr32(errno_at, 22); return 0; }
+    while (s < 3 + MAX_FILES && streams[s].at) s++;
+    if (s == 3 + MAX_FILES) { wr32(errno_at, 24); return 0; }
+    uint32_t h = open_file(name, access, how);
+    if (h == 0xFFFFFFFFu) { wr32(errno_at, last_error == 2 || last_error == 3 ? 2 : 13); return 0; }
+    if (mode[0] == 'a') fcntl(files[file_slot(h)].fd - 1, F_SETFL, O_APPEND);
+    uint32_t a = heap(32);
+    if (!a) die("out of memory");
+    streams[s].at = a; streams[s].handle = h; streams[s].binary = strchr(mode, 'b') != NULL;
+    return a;
+}
+static int crt(const char *n, uint32_t *out) {
+    uint32_t a = 0, b = 0, c = 0, v = 0;
+    if (!strcmp(n, "_initterm")) {
+        for (a = arg(0), b = arg(1); a < b; a += 4) if (rd32(a)) call_guest(rd32(a));
+    }
+    else if (!strcmp(n, "__set_app_type") || !strcmp(n, "__setusermatherr")
+             || !strcmp(n, "_lock") || !strcmp(n, "_unlock")) v = 0;   /* one thread */
+    else if (!strcmp(n, "__p__fmode")) v = fmode_at;
+    else if (!strcmp(n, "__p__commode")) v = commode_at;
+    else if (!strcmp(n, "_errno")) v = errno_at;
+    else if (!strcmp(n, "__getmainargs")) {
+        uint32_t argv = heap(8), env = heap(4);
+        wr32(argv, dup_str(prog_name)); wr32(argv + 4, 0); wr32(env, 0);
+        wr32(arg(0), 1); wr32(arg(1), argv); wr32(arg(2), env);
+    }
+    else if (!strcmp(n, "_onexit")) { if (natexit < 64) v = atexit_fn[natexit++] = arg(0); }
+    else if (!strcmp(n, "signal")) v = 0;               /* no signals are ever raised */
+    else if (!strcmp(n, "_cexit")) { while (natexit) call_guest(atexit_fn[--natexit]); fflush(NULL); }
+    else if (!strcmp(n, "exit")) quit((int)arg(0));
+    else if (!strcmp(n, "_amsg_exit")) die("C runtime error %u", arg(0));
+    else if (!strcmp(n, "abort")) die("the program called abort()");
+    else if (!strcmp(n, "malloc")) v = heap(arg(0));
+    else if (!strcmp(n, "calloc")) {
+        uint64_t t = (uint64_t)arg(0) * arg(1);
+        if (t <= HEAP_HI && (v = heap(t)) && t) memset(ptr(v, t), 0, t);
+    }
+    else if (!strcmp(n, "free")) heap_free(arg(0));
+    else if (!strcmp(n, "memcpy")) { a = arg(0); if (arg(2)) memmove(ptr(a, arg(2)), ptr(arg(1), arg(2)), arg(2)); v = a; }
+    else if (!strcmp(n, "memset")) { a = arg(0); if (arg(2)) memset(ptr(a, arg(2)), arg(1), arg(2)); v = a; }
+    else if (!strcmp(n, "strlen")) v = strlen(str(arg(0)));
+    else if (!strcmp(n, "strcspn")) v = strcspn(str(arg(0)), str(arg(1)));
+    else if (!strcmp(n, "strchr")) {
+        const char *s = str(arg(0)), *p = strchr(s, (int)arg(1)); v = p ? arg(0) + (p - s) : 0;
+    }
+    else if (!strcmp(n, "strncmp")) {
+        for (a = arg(0), b = arg(1), c = arg(2); c; a++, b++, c--) {
+            int d = *ptr(a, 1) - *ptr(b, 1);
+            if (d || !*ptr(a, 1)) { v = d < 0 ? (uint32_t)-1 : d > 0; break; }
+        }
+    }
+    else if (!strcmp(n, "atoi")) v = (uint32_t)strtol(str(arg(0)), NULL, 10);
+    else if (!strcmp(n, "wcslen")) { for (a = arg(0); *ptr(a, 1) || *ptr(a + 1, 1); a += 2) v++; }
+    else if (!strcmp(n, "fopen")) v = c_fopen(str(arg(0)), str(arg(1)));
+    else if (!strcmp(n, "fclose")) {
+        int s = stream_of(arg(0));
+        if (s >= 3) { int i = file_slot(streams[s].handle); if (i >= 0) { close(files[i].fd - 1); files[i].fd = 0; }
+                      heap_free(streams[s].at); streams[s].at = 0; }
+    }
+    else if (!strcmp(n, "fflush")) v = fflush(NULL) ? (uint32_t)-1 : 0;
+    else if (!strcmp(n, "fputc")) { char ch = arg(0); v = stream_put(stream_of(arg(1)), &ch, 1) ? (uint8_t)ch : (uint32_t)-1; }
+    else if (!strcmp(n, "fwrite")) {
+        uint64_t t = (uint64_t)arg(1) * arg(2);
+        if (t > MEM_SIZE) die("fwrite too large");
+        v = !t || stream_put(stream_of(arg(3)), (char *)ptr(arg(0), t), t) ? arg(2) : 0;
+    }
+    else if (!strcmp(n, "puts")) { const char *s = str(arg(0)); v = stream_put(1, s, strlen(s)) && stream_put(1, "\n", 1) ? 0 : (uint32_t)-1; }
+    else if (!strcmp(n, "fgets")) {
+        int s = stream_of(arg(2)), ch = 0, len = (int)arg(1), i = 0;
+        a = arg(0);
+        while (i < len - 1 && ch != '\n' && (ch = stream_get(s)) >= 0) *ptr(a + i++, 1) = ch;
+        if (i) { *ptr(a + i, 1) = 0; v = a; }
+    }
+    else if (!strcmp(n, "fprintf")) v = format(stream_of(arg(0)), str(arg(1)), r[ESP] + 8);
+    else if (!strcmp(n, "vfprintf")) v = format(stream_of(arg(0)), str(arg(1)), arg(2));
+    else if (!strcmp(n, "strerror")) v = dup_str(strerror((int)arg(0)));
+    else if (!strcmp(n, "perror")) {
+        const char *s = str(arg(0)), *e = strerror((int)rd32(errno_at));
+        stream_put(2, s, strlen(s)); stream_put(2, ": ", 2); stream_put(2, e, strlen(e)); stream_put(2, "\n", 1);
+    }
+    else if (!strcmp(n, "setlocale")) {
+        a = arg(1);
+        if (!a || !*str(a) || !strcmp(str(a), "C")) v = dup_str("C");
+    }
+    else if (!strcmp(n, "localeconv")) {
+        v = heap(48); b = dup_str("."); c = dup_str("");
+        for (a = 0; a < 10; a++) wr32(v + 4 * a, a ? c : b);
+        memset(ptr(v + 40, 8), 127, 8);
+    }
+    else return 0;
+    *out = v; return 1;
+}
+/* some imports are variables, not functions */
+static uint32_t data_import(const char *n) {
+    if (!strcmp(n, "_iob")) return iob_at;
+    if (!strcmp(n, "__initenv")) { uint32_t a = heap(4); wr32(a, 0); return a; }
+    if (!strcmp(n, "__mb_cur_max")) { uint32_t a = heap(4); wr32(a, 1); return a; }
+    return 0;
+}
+static void crt_init(void) {
+    wr32(base + HEAP_LO, HEAP_HI - HEAP_LO);
+    errno_at = heap(4); fmode_at = heap(4); commode_at = heap(4); iob_at = heap(96);
+    wr32(errno_at, 0); wr32(fmode_at, 0); wr32(commode_at, 0);
+    for (int i = 0; i < 3; i++) { streams[i].at = iob_at + 32 * i; streams[i].handle = i + 1; }
+}
+
 static void call_api(int id) {
     const char *n = api[id];
     uint32_t ret = pop(), result; int args;
+    if (crt(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (!strcmp(n, "GetStdHandle")) {
         uint32_t which = arg(0); args = 1;
         if (which == (uint32_t)-10) result = 1;
@@ -303,6 +529,21 @@ static void call_api(int id) {
         else last_error = 6;
     } else if (!strcmp(n, "MessageBoxA")) {
         args = 4; result = message_box(arg(1), arg(2), arg(3));
+    } else if (!strcmp(n, "InitializeCriticalSection") || !strcmp(n, "EnterCriticalSection")
+               || !strcmp(n, "LeaveCriticalSection") || !strcmp(n, "DeleteCriticalSection")) {
+        args = 1; result = 0;                              /* one thread */
+    } else if (!strcmp(n, "SetUnhandledExceptionFilter")) {
+        args = 1; result = exit_filter; exit_filter = arg(0);
+    } else if (!strcmp(n, "GetModuleHandleA") || !strcmp(n, "GetModuleHandleW")) {
+        args = 1; result = arg(0) ? 0 : base; if (arg(0)) last_error = 126;
+    } else if (!strcmp(n, "LoadLibraryA")) { args = 1; result = 0; last_error = 126; }
+    else if (!strcmp(n, "GetProcAddress")) { args = 2; result = 0; last_error = 127; }
+    else if (!strcmp(n, "FreeLibrary")) { args = 1; result = 0; last_error = 6; }
+    else if (!strcmp(n, "TlsGetValue")) { args = 1; result = 0; last_error = 0; }   /* nothing stored */
+    else if (!strcmp(n, "Sleep")) { args = 1; result = 0; usleep(arg(0) > 60000 ? 60000000u : arg(0) * 1000u); }
+    else if (!strcmp(n, "GetCurrentDirectoryA")) {       /* the sandbox root */
+        args = 2; result = 4;
+        if (arg(0) >= 4) { memcpy(ptr(arg(1), 4), "C:\\", 4); result = 3; }
     } else if (!strcmp(n, "GetLastError")) { args = 0; result = last_error; }
     else if (!strcmp(n, "ExitProcess")) exit((int)arg(0));
     else die("unsupported API %s", n);
@@ -340,6 +581,10 @@ static void load(const char *path) {
         if (size > (uint32_t)fsize || raw > (uint32_t)fsize - size) die("bad section");
         memcpy(ptr(base + va, size), file + raw, size);
     }
+    if (F(opt + 56, 4) > HEAP_LO) die("program is too large");
+    crt_init();
+    const char *leaf = strrchr(path, '/');
+    snprintf(prog_name, sizeof prog_name, "C:\\%s", leaf ? leaf + 1 : path);
     uint32_t imp = F(opt + 104, 4);
     for (uint32_t d = base + imp; imp && rd32(d + 12); d += 20) {
         uint32_t iat = base + rd32(d + 16);
@@ -349,7 +594,8 @@ static void load(const char *path) {
             if (napi == MAX_API) die("too many imports");
             if (e >> 31) snprintf(api[napi], 64, "ordinal %u", e & 0xFFFF);
             else snprintf(api[napi], 64, "%s", str(base + e + 2));
-            wr32(iat, API_BASE + napi++);
+            uint32_t var = data_import(api[napi]);
+            if (var) wr32(iat, var); else wr32(iat, API_BASE + napi++);
         }
     }
     eip = base + F(opt + 16, 4);
@@ -358,7 +604,7 @@ static void load(const char *path) {
     wr32(teb + 4, teb);              /* stack base */
     wr32(teb + 8, teb - (1u << 20)); /* stack limit */
     wr32(teb + 0x18, teb);           /* self */
-    r[ESP] = teb - 64;
+    r[ESP] = teb - 64; wr32(r[ESP], SENTINEL);
 }
 
 /* ---- operands of 8, 16 or 32 bits ---- */
@@ -450,10 +696,11 @@ static void group3(ModRM m, int n) {             /* TEST NOT NEG MUL IMUL DIV ID
 
 static void step(void) {
     at = eip;
-    uint8_t op = f8(); ModRM m; uint32_t v; int osize = 32;
+    uint8_t op = f8(); ModRM m; uint32_t v; int osize = 32, rep = 0;
     use_fs = 0;
-    while (op == 0x66 || op == 0x64 || op == 0xF0) {
-        if (op == 0x66) osize = 16; else if (op == 0x64) use_fs = 1;
+    while (op == 0x66 || op == 0x64 || op == 0xF0 || op == 0x2E || op == 0x3E || op == 0x26 || op == 0x36 || op == 0xF2 || op == 0xF3) {
+        if (op >= 0xF2 && op <= 0xF3) rep = op;
+        if (op == 0x66) osize = 16; else if (op == 0x64) use_fs = 1;   /* other segments are flat */
         op = f8(); }
     if (osize == 16 && ((op >= 0x50 && op <= 0x7F) || (op >= 0xC2 && op <= 0xC3) || op >= 0xE8)
         && op != 0x69 && op != 0x6B && op != 0xF7 && op != 0xFF && op != 0xF6 && op != 0xFE)
@@ -477,8 +724,27 @@ static void step(void) {
     if (op >= 0xB0 && op <= 0xB7) { wg(op & 7, f8(), 8); return; }
     if (op >= 0xB8 && op <= 0xBF) { wg(op & 7, imm(osize), osize); return; }
     int n = (op & 1) ? osize : 8;                /* width for paired opcodes */
+    if ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF)) {   /* MOVS CMPS STOS LODS SCAS */
+        int k = n / 8, kind = op & ~1;
+        while (!rep || r[ECX]) {
+            ModRM src = { 0, 0, 1, r[ESI] }, dst = { 0, 0, 1, r[EDI] };
+            if (kind == 0xA4) { wr(dst, rd(src, n), n); r[ESI] += k; r[EDI] += k; }
+            else if (kind == 0xA6) { arith(7, rd(src, n), rd(dst, n), n); r[ESI] += k; r[EDI] += k; }
+            else if (kind == 0xAA) { wr(dst, rg(EAX, n), n); r[EDI] += k; }
+            else if (kind == 0xAC) { wg(EAX, rd(src, n), n); r[ESI] += k; }
+            else { arith(7, rg(EAX, n), rd(dst, n), n); r[EDI] += k; }
+            if (!rep) break;
+            r[ECX]--;
+            if ((kind == 0xA6 || kind == 0xAE) && zf != (rep == 0xF3)) break;
+        }
+        return;
+    }
     switch (op) {
+    case 0xDB: if (f8() != 0xE3) die("floating point is not supported yet"); break;   /* FNINIT */
     case 0x90: break;
+    case 0xFC: break;                            /* CLD: already forward */
+    case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
+        v = r[EAX]; wg(EAX, r[op & 7], osize); wg(op & 7, v, osize); break;
     case 0x68: push(f32()); break;
     case 0x6A: push(s8()); break;
     case 0x69: case 0x6B:
@@ -529,6 +795,7 @@ static void step(void) {
             arith(7, rg(EAX, w), v, w);
             if (zf) wr(m, rg(m.reg, w), w); else wg(EAX, v, w);
         }
+        else if (o2 == 0x1F) { use_fs = 0; m = modrm(); }          /* multi-byte NOP */
         else if (o2 == 0xAF) { m = modrm(); wg(m.reg, imul(rg(m.reg, osize), rd(m, osize), osize), osize); }
         else if (o2 == 0xB6 || o2 == 0xB7) { m = modrm(); wg(m.reg, rd(m, o2 == 0xB6 ? 8 : 16), osize); }
         else if (o2 == 0xBE || o2 == 0xBF) {
@@ -539,14 +806,7 @@ static void step(void) {
     default: die("unsupported instruction 0x%02x", op);
     }
 }
-static void run(void) {
-    for (;;) {
-        if (eip >= API_BASE) {
-            if (eip - API_BASE >= (uint32_t)napi) die("jump to nowhere");
-            call_api(eip - API_BASE);
-        } else step();
-    }
-}
+static void run(void) { run_until(SENTINEL); quit((int)r[EAX]); }
 
 int main(int argc, char **argv) {
     const char *prog = argv[argc - 1];
