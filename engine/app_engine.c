@@ -174,8 +174,10 @@ static uint32_t open_file(const char *name, uint32_t access, uint32_t how) {
     for (const char *c = path; *c; c += strcspn(c, "\\/"), c += *c != 0)
         if (strcspn(c, "\\/") == 2 && !strncmp(c, "..", 2)) return refuse(name, "'..' is not allowed", 5);
     if (!permitted(name, wr)) return refuse(name, "blocked by you", 5);
-    mkdir("sandbox", 0700);
-    int dir = open("sandbox", O_RDONLY | O_DIRECTORY | O_NOFOLLOW), fd = -1;
+    const char *root = getenv("EXE_SANDBOX");       /* the app picks C: */
+    if (!root || !*root) root = "sandbox";
+    mkdir(root, 0700);
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW), fd = -1;
     if (dir < 0) return refuse(name, "no sandbox folder", 3);
     char *save, *part = strtok_r(path, "\\/", &save);
     while (part) {
