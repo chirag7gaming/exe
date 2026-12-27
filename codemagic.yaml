@@ -28,7 +28,7 @@ workflows:
           for t in armeabi-v7a:armv7a-linux-androideabi27 arm64-v8a:aarch64-linux-android27; do
             out=app/src/main/jniLibs/${t%:*}
             mkdir -p $out
-            $BIN/${t#*:}-clang -O2 -Wall -D_GNU_SOURCE app_engine.c -o $out/libengine.so
+            $BIN/${t#*:}-clang -O2 -Wall -D_GNU_SOURCE app_engine.c -o $out/libengine.so -lm
           done
       - name: Build APK
         script: |
