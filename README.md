@@ -3,7 +3,7 @@
 Run small 32-bit Windows `.exe` programs on Android, using our own engine.
 The app uses **no Wine, Box86 or PRoot**.
 
-By **Fish Gang Co.** · Zero ads. Forever free. Made in India.
+By **Fish Gang Co.** (Chirag)· Zero ads. Forever free. Made in India.
 
 > **Early and experimental.** Only a small part of the Windows API is implemented, so many `.exe` files will not run.
 
