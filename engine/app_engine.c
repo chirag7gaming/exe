@@ -127,7 +127,10 @@ static int reply(void) {
     while (read(0, &c, 1) == 1) {
         if (n < sizeof line) line[n++] = c;
         if (c != '\n') continue;
-        if (n > 1 && line[0] == 2) return line[1];
+        if (n > 1 && line[0] == 2) {
+            if (line[1] == 'y' || line[1] == 'n') return line[1];
+            n = 0; continue;                 /* a stray window event */
+        }
         if (n <= sizeof stash - sn) { memcpy(stash + sn, line, n); sn += n; }
         n = 0;
     }
@@ -559,7 +562,39 @@ static uint32_t shell_open(const char *file, const char *params) {
 /* ---- windows: the app draws them, the engine keeps the Windows behaviour ---- */
 #define MAX_WIN 64
 #define H_WIN 0x10000u
-static struct { int used, kind, visible; uint32_t parent, proc, id; } wins[MAX_WIN];
+static struct { int used, kind, visible, dirty, erase, w, h, x, y; uint32_t parent, proc, id, bg, brush, pen, fg, bk; int bkmode; char *text; } wins[MAX_WIN];
+#define H_DC 0x20000u
+#define H_OBJ 0x30000u
+#define H_STOCK 0x40000u
+#define BEIGE 0xD8E9ECu                       /* colours are 0x00BBGGRR */
+static struct { int used, pen; uint32_t color; } objs[64];
+static uint32_t class_bg[16];
+/* colour of a brush or pen; -1 means draw nothing */
+static int32_t color_of(uint32_t h) {
+    if (h - H_OBJ < 64 && objs[h - H_OBJ].used) return (int32_t)objs[h - H_OBJ].color;
+    switch (h - H_STOCK) {
+    case 0: case 6: return 0xFFFFFF;  case 1: return 0xC0C0C0;  case 2: return 0x808080;
+    case 3: return 0x404040;          case 4: case 7: return 0; default: return -1;
+    }
+}
+static uint32_t make_object(int pen, uint32_t color) {
+    for (int i = 0; i < 64; i++) if (!objs[i].used) { objs[i].used = 1; objs[i].pen = pen; objs[i].color = color & 0xFFFFFF; return H_OBJ + i; }
+    last_error = 8; return 0;
+}
+static uint32_t background(uint32_t v) {       /* hbrBackground: a system colour or a brush */
+    if (v == 6) return 0xFFFFFF;
+    if (v >= H_OBJ) return (uint32_t)color_of(v);
+    return BEIGE;
+}
+static void draw(int i, const char *op, int a, int b, int c, int d, int32_t fill, int32_t line) {
+    fprintf(stderr, "\001DRAW\t%u\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n", H_WIN + i, op, a, b, c, d, fill, line);
+}
+static void set_text(int i, const char *t) {
+    free(wins[i].text); wins[i].text = strdup(t);
+    fprintf(stderr, "\001WIN\thex\t%u\t", H_WIN + i);
+    for (; *t; t++) if (*t != '\r') fprintf(stderr, "%02x", (unsigned char)*t);
+    fputc('\n', stderr);
+}
 static struct { char name[64]; uint32_t proc; } classes[16];
 static struct { uint32_t h, msg, wp, lp; } queue[32];
 static int nclass, qlen, quitting;
@@ -585,29 +620,31 @@ static void destroy(uint32_t h) {
     int i = win_index(h);
     if (i < 0) return;
     send_message(h, 2 /* WM_DESTROY */, 0, 0);
+    free(wins[i].text); wins[i].text = NULL;
     for (int k = 0; k < MAX_WIN; k++) if (wins[k].used && wins[k].parent == h) destroy(H_WIN + k);
     wins[i].used = 0;
     fprintf(stderr, "\001WIN\tdel\t%u\n", H_WIN + i);
 }
-static uint32_t register_class(uint32_t proc, uint32_t name) {
+static uint32_t register_class(uint32_t proc, uint32_t name, uint32_t bg) {
     if (nclass == 16) { last_error = 8; return 0; }
     snprintf(classes[nclass].name, 64, "%s", str(name));
-    classes[nclass].proc = proc;
+    classes[nclass].proc = proc; class_bg[nclass] = background(bg);
     return 0xC000 + nclass++;
 }
 static uint32_t create_window(void) {
     uint32_t cls = arg(1), text = arg(2), style = arg(3), parent = arg(8), id = arg(9), param = arg(11);
     int x = (int)arg(4), y = (int)arg(5), w = (int)arg(6), h = (int)arg(7), i = 0, kind = 0;
-    uint32_t proc = 0;
+    uint32_t proc = 0, bg = BEIGE;
     if (!ui) { last_error = 1400; fputs("engine: windows need the app\n", stderr); return 0; }
     const char *name = cls > 0xFFFF ? str(cls) : NULL;
     for (int k = 0; k < nclass; k++)
-        if (name ? !strcasecmp(name, classes[k].name) : cls == 0xC000u + k) { kind = 'w'; proc = classes[k].proc; }
+        if (name ? !strcasecmp(name, classes[k].name) : cls == 0xC000u + k) { kind = 'w'; proc = classes[k].proc; bg = class_bg[k]; }
     if (!kind && name && !strcasecmp(name, "BUTTON")) {
         if ((style & 15) > 1) { fputs("engine: only push buttons are supported\n", stderr); last_error = 50; return 0; }
         kind = 'b';
     }
     if (!kind && name && !strcasecmp(name, "STATIC")) kind = 's';
+    if (!kind && name && !strcasecmp(name, "EDIT")) kind = 'e';
     if (!kind) { fprintf(stderr, "engine: window class %s is not supported\n", name ? name : "(atom)"); last_error = 1407; return 0; }
     while (i < MAX_WIN && wins[i].used) i++;
     if (i == MAX_WIN) { last_error = 8; return 0; }
@@ -616,9 +653,13 @@ static uint32_t create_window(void) {
     wins[i].used = 1; wins[i].kind = kind; wins[i].parent = parent; wins[i].proc = proc; wins[i].id = id;
     wins[i].visible = (style & 0x10000000u) != 0;         /* WS_VISIBLE */
     uint32_t hwnd = H_WIN + i;
+    wins[i].x = x; wins[i].y = y; wins[i].w = w; wins[i].h = h; wins[i].bg = bg; wins[i].dirty = proc != 0; wins[i].erase = 1;
+    wins[i].brush = H_STOCK + 0; wins[i].pen = H_STOCK + 7; wins[i].fg = 0; wins[i].bk = 0xFFFFFF; wins[i].bkmode = 2;
+    free(wins[i].text); wins[i].text = strdup(text ? str(text) : "");
     fprintf(stderr, "\001WIN\tnew\t%u\t%u\t%c\t%d\t%d\t%d\t%d\t%d\t", hwnd, parent, kind, x, y, w, h, wins[i].visible);
     if (text) show(stderr, str(text));
     fputc('\n', stderr);
+    if (kind == 'w') draw(i, "clear", 0, 0, 0, 0, bg, -1);
     if (proc) {                                           /* WM_CREATE with its CREATESTRUCT */
         uint32_t cs = heap(48);
         if (!cs) die("out of memory");
@@ -630,19 +671,37 @@ static uint32_t create_window(void) {
     }
     return hwnd;
 }
-/* waits for a click or a close from the app; other input is kept for the program */
+/* waits for one thing from the app; other input is kept for the program */
 static void wait_event(void) {
-    char line[512], c; size_t n = 0;
+    static char line[20000]; char c; size_t n = 0;
     fflush(NULL);
     while (read(0, &c, 1) == 1) {
         if (n < sizeof line - 1) line[n++] = c;
         if (c != '\n') continue;
         line[n] = 0;
-        if (line[0] == 2 && (line[1] == 'c' || line[1] == 'x')) {
-            uint32_t h = strtoul(line + 2, NULL, 10); int i = win_index(h);
-            if (i < 0) { n = 0; continue; }
-            if (line[1] == 'x') post(h, 0x10 /* WM_CLOSE */, 0, 0);
-            else post(wins[i].parent, 0x111 /* WM_COMMAND */, wins[i].id & 0xFFFF, h);
+        if (line[0] == 2 && line[1] && strchr("cxtm", line[1])) {
+            char *p = line + 2;
+            uint32_t h = strtoul(p, &p, 10); int i = win_index(h);
+            n = 0;
+            if (i < 0) continue;
+            if (line[1] == 'x') post(h, 0x10, 0, 0);
+            else if (line[1] == 'c') post(wins[i].parent, 0x111, wins[i].id & 0xFFFF, h);
+            else if (line[1] == 'm') {                   /* mouse */
+                uint32_t msg = strtoul(p, &p, 10); int x = (int)strtol(p, &p, 10), y = (int)strtol(p, &p, 10);
+                if (msg < 0x200 || msg > 0x202) continue;
+                post(h, msg, msg != 0x202, (uint32_t)(y & 0xFFFF) << 16 | (x & 0xFFFF));
+            } else {                                     /* a text box changed: hex bytes */
+                while (*p == ' ') p++;
+                size_t len = strcspn(p, "\r\n"); char *t = malloc(len + 1); size_t k = 0;
+                if (!t) die("out of memory");
+                for (size_t q = 0; q + 1 < len; q += 2) {
+                    char two[3] = { p[q], p[q + 1], 0 }; char ch = (char)strtoul(two, NULL, 16);
+                    if (ch == '\n') t[k++] = '\r';
+                    if (ch) t[k++] = ch;
+                }
+                t[k] = 0; free(wins[i].text); wins[i].text = t;
+                post(wins[i].parent, 0x111, 0x300u << 16 | (wins[i].id & 0xFFFF), h);   /* EN_CHANGE */
+            }
             return;
         }
         if (n <= sizeof stash - sn) { memcpy(stash + sn, line, n); sn += n; }
@@ -650,21 +709,115 @@ static void wait_event(void) {
     }
     die("the app stopped sending window events");
 }
+static int painting(void) {                  /* a window that still needs WM_PAINT */
+    for (int i = 0; i < MAX_WIN; i++) if (wins[i].used && wins[i].dirty && wins[i].visible) return i;
+    return -1;
+}
+/* drawing calls (user32 and gdi32) */
+static int gdi(const char *n, uint32_t *result) {
+    int args, i = -1; uint32_t v = 1;
+    #define DC() do { i = win_index(H_WIN + (arg(0) - H_DC)); if (i < 0) { last_error = 6; v = 0; } } while (0)
+    if (!strcmp(n, "BeginPaint")) {
+        args = 2; i = win_index(arg(0)); v = 0;
+        if (i >= 0) {
+            memset(ptr(arg(1), 64), 0, 64);
+            wr32(arg(1), H_DC + i); wr32(arg(1) + 16, wins[i].w); wr32(arg(1) + 20, wins[i].h);
+            if (wins[i].erase) draw(i, "clear", 0, 0, 0, 0, wins[i].bg, -1);
+            wins[i].dirty = wins[i].erase = 0; v = H_DC + i;
+        }
+    }
+    else if (!strcmp(n, "EndPaint")) args = 2;
+    else if (!strcmp(n, "GetDC")) { args = 1; i = win_index(arg(0)); v = i >= 0 ? H_DC + i : 0; }
+    else if (!strcmp(n, "ReleaseDC")) args = 2;
+    else if (!strcmp(n, "InvalidateRect")) {
+        args = 3; i = win_index(arg(0));
+        if (i >= 0) { wins[i].dirty = 1; wins[i].erase |= arg(2) != 0; } else v = 0;
+    }
+    else if (!strcmp(n, "GetClientRect")) {
+        args = 2; i = win_index(arg(0));
+        if (i >= 0) {
+            int h = wins[i].kind == 'w' ? (wins[i].h - 30 > 40 ? wins[i].h - 30 : 40) : wins[i].h;
+            wr32(arg(1), 0); wr32(arg(1) + 4, 0); wr32(arg(1) + 8, wins[i].w); wr32(arg(1) + 12, h);
+        } else v = 0;
+    }
+    else if (!strcmp(n, "CreateSolidBrush")) { args = 1; v = make_object(0, arg(0)); }
+    else if (!strcmp(n, "CreatePen")) { args = 3; v = make_object(1, arg(2)); }
+    else if (!strcmp(n, "GetStockObject")) { args = 1; v = arg(0) <= 8 ? H_STOCK + arg(0) : 0; }
+    else if (!strcmp(n, "DeleteObject")) { args = 1; if (arg(0) - H_OBJ < 64) objs[arg(0) - H_OBJ].used = 0; }
+    else if (!strcmp(n, "SelectObject")) {
+        args = 2; DC();
+        if (i >= 0) {
+            uint32_t o = arg(1), k = o - H_STOCK;
+            int pen = o - H_OBJ < 64 ? objs[o - H_OBJ].pen : k >= 6 && k <= 8;
+            if (o - H_OBJ >= 64 && k > 8) { last_error = 6; v = 0; }
+            else if (pen) { v = wins[i].pen; wins[i].pen = o; }
+            else { v = wins[i].brush; wins[i].brush = o; }
+        }
+    }
+    else if (!strcmp(n, "SetTextColor")) { args = 2; DC(); if (i >= 0) { v = wins[i].fg; wins[i].fg = arg(1) & 0xFFFFFF; } }
+    else if (!strcmp(n, "SetBkColor")) { args = 2; DC(); if (i >= 0) { v = wins[i].bk; wins[i].bk = arg(1) & 0xFFFFFF; } }
+    else if (!strcmp(n, "SetBkMode")) { args = 2; DC(); if (i >= 0) { v = wins[i].bkmode; wins[i].bkmode = arg(1); } }
+    else if (!strcmp(n, "Rectangle") || !strcmp(n, "Ellipse")) {
+        args = 5; DC();
+        if (i >= 0) draw(i, *n == 'R' ? "rect" : "oval", arg(1), arg(2), arg(3), arg(4), color_of(wins[i].brush), color_of(wins[i].pen));
+    }
+    else if (!strcmp(n, "FillRect")) {
+        args = 3; DC();
+        if (i >= 0) { uint32_t q = arg(1); draw(i, "rect", rd32(q), rd32(q + 4), rd32(q + 8), rd32(q + 12),
+                                            (int32_t)(arg(2) >= H_OBJ ? (uint32_t)color_of(arg(2)) : background(arg(2))), -1); }
+    }
+    else if (!strcmp(n, "MoveToEx")) {
+        args = 4; DC();
+        if (i >= 0) { if (arg(3)) { wr32(arg(3), wins[i].x); wr32(arg(3) + 4, wins[i].y); } wins[i].x = arg(1); wins[i].y = arg(2); }
+    }
+    else if (!strcmp(n, "LineTo")) {
+        args = 3; DC();
+        if (i >= 0) { draw(i, "line", wins[i].x, wins[i].y, arg(1), arg(2), -1, color_of(wins[i].pen)); wins[i].x = arg(1); wins[i].y = arg(2); }
+    }
+    else if (!strcmp(n, "SetPixel")) {
+        args = 4; DC(); v = arg(3);
+        if (i >= 0) draw(i, "rect", arg(1), arg(2), arg(1) + 1, arg(2) + 1, arg(3) & 0xFFFFFF, -1);
+    }
+    else if (!strcmp(n, "TextOutA")) {
+        args = 5; DC();
+        if (i >= 0) {
+            int len = (int)arg(4);
+            if (len < 0 || len > 4096) die("bad TextOut length");
+            const unsigned char *t = len ? ptr(arg(3), len) : NULL;
+            fprintf(stderr, "\001DRAW\t%u\ttext\t%d\t%d\t0\t0\t%d\t%d\t", H_WIN + i, (int)arg(1), (int)arg(2),
+                    wins[i].bkmode == 2 ? (int)wins[i].bk : -1, (int)wins[i].fg);
+            for (int k = 0; k < len; k++) fputc(t[k] >= 32 && t[k] != 127 ? t[k] : ' ', stderr);
+            fputc('\n', stderr);
+        }
+    }
+    else return 0;
+    r[ESP] += 4 * args; *result = v; return 1;
+}
 static int user32(const char *n, uint32_t *result) {      /* stdcall: pops its own arguments */
     int args; uint32_t v = 0;
-    if (!strcmp(n, "RegisterClassA")) { args = 1; v = register_class(rd32(arg(0) + 4), rd32(arg(0) + 36)); }
-    else if (!strcmp(n, "RegisterClassExA")) { args = 1; v = register_class(rd32(arg(0) + 8), rd32(arg(0) + 40)); }
+    if (!strcmp(n, "RegisterClassA")) { args = 1; v = register_class(rd32(arg(0) + 4), rd32(arg(0) + 36), rd32(arg(0) + 28)); }
+    else if (!strcmp(n, "RegisterClassExA")) { args = 1; v = register_class(rd32(arg(0) + 8), rd32(arg(0) + 40), rd32(arg(0) + 32)); }
     else if (!strcmp(n, "CreateWindowExA")) { args = 12; v = create_window(); }
     else if (!strcmp(n, "ShowWindow")) {
         int i = win_index(arg(0)); args = 2;
         if (i >= 0) { v = wins[i].visible; wins[i].visible = arg(1) != 0;
                       fprintf(stderr, "\001WIN\tshow\t%u\t%d\n", arg(0), wins[i].visible); }
     }
-    else if (!strcmp(n, "UpdateWindow")) { args = 1; v = win_index(arg(0)) >= 0; }
+    else if (!strcmp(n, "UpdateWindow")) {
+        int i = win_index(arg(0)); args = 1; v = i >= 0;
+        if (v && wins[i].dirty && wins[i].visible) send_message(arg(0), 0x0F, 0, 0);
+    }
     else if (!strcmp(n, "SetWindowTextA")) {
-        args = 2; v = win_index(arg(0)) >= 0;
-        if (v) { fprintf(stderr, "\001WIN\ttext\t%u\t", arg(0)); show(stderr, str(arg(1))); fputc('\n', stderr); }
-        else last_error = 1400;
+        int i = win_index(arg(0)); args = 2; v = i >= 0;
+        if (v) set_text(i, str(arg(1))); else last_error = 1400;
+    }
+    else if (!strcmp(n, "GetWindowTextLengthA")) { int i = win_index(arg(0)); args = 1; if (i >= 0) v = strlen(wins[i].text); }
+    else if (!strcmp(n, "GetWindowTextA")) {
+        int i = win_index(arg(0)), max = (int)arg(2); args = 3;
+        if (i >= 0 && max > 0) {
+            v = strlen(wins[i].text); if (v > (uint32_t)max - 1) v = max - 1;
+            memcpy(ptr(arg(1), v + 1), wins[i].text, v); *ptr(arg(1) + v, 1) = 0;
+        }
     }
     else if (!strcmp(n, "GetDlgItem")) {
         args = 2;
@@ -672,25 +825,26 @@ static int user32(const char *n, uint32_t *result) {      /* stdcall: pops its o
     }
     else if (!strcmp(n, "GetMessageA")) {
         args = 4;
-        while (!qlen && !quitting) wait_event();
+        while (!qlen && !quitting && painting() < 0) wait_event();
         uint32_t m = arg(0);
         memset(ptr(m, 28), 0, 28);
         if (qlen) {
             wr32(m, queue[0].h); wr32(m + 4, queue[0].msg); wr32(m + 8, queue[0].wp); wr32(m + 12, queue[0].lp);
             memmove(queue, queue + 1, --qlen * sizeof queue[0]); v = 1;
-        } else { wr32(m + 4, 0x12 /* WM_QUIT */); wr32(m + 8, quit_code); quitting = 0; }
+        } else if (!quitting) { wr32(m, H_WIN + painting()); wr32(m + 4, 0x0F /* WM_PAINT */); v = 1; }
+        else { wr32(m + 4, 0x12 /* WM_QUIT */); wr32(m + 8, quit_code); quitting = 0; }
     }
     else if (!strcmp(n, "TranslateMessage")) args = 1;    /* no keyboard messages */
     else if (!strcmp(n, "DispatchMessageA")) {
         uint32_t m = arg(0); args = 1;
         v = send_message(rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12));
     }
-    else if (!strcmp(n, "DefWindowProcA")) { args = 4; if (arg(1) == 0x10) destroy(arg(0)); }
+    else if (!strcmp(n, "DefWindowProcA")) { args = 4; int i = win_index(arg(0));
+        if (arg(1) == 0x10) destroy(arg(0)); else if (arg(1) == 0x0F && i >= 0) wins[i].dirty = 0; }
     else if (!strcmp(n, "DestroyWindow")) { args = 1; v = win_index(arg(0)) >= 0; destroy(arg(0)); }
     else if (!strcmp(n, "PostQuitMessage")) { args = 1; quitting = 1; quit_code = arg(0); }
     else if (!strcmp(n, "GetStartupInfoA")) { args = 1; memset(ptr(arg(0), 68), 0, 68); wr32(arg(0), 68); }
     else if (!strcmp(n, "LoadCursorA") || !strcmp(n, "LoadIconA")) { args = 2; v = 1; }   /* the app draws its own */
-    else if (!strcmp(n, "GetStockObject")) { args = 1; v = 1; }
     else return 0;
     r[ESP] += 4 * args; *result = v; return 1;
 }
@@ -699,7 +853,7 @@ static void call_api(int id) {
     const char *n = api[id];
     uint32_t ret = pop(), result; int args;
     calls[id]++;
-    if (user32(n, &result)) { r[EAX] = result; eip = ret; return; }
+    if (user32(n, &result) || gdi(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (crt(n, &result)) { r[EAX] = result; eip = ret; return; }
     if (!strcmp(n, "GetStdHandle")) {
         uint32_t which = arg(0); args = 1;
