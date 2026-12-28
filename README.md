@@ -29,7 +29,7 @@ If a program stops, **Report** shows why.
 ## Not supported yet
 
 - 64-bit and .NET programs
-- Text boxes, checkboxes, menus, custom drawing and keyboard messages
+- Checkboxes, menus, and keyboard messages
 - Multiple threads
 - Most of the Windows API and much of the C runtime
 
