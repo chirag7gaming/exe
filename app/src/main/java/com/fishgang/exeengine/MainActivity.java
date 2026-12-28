@@ -30,6 +30,8 @@ public class MainActivity extends Activity {
     private TextView title;
     private File saving;
     private FrameLayout desk;
+    private final java.util.HashMap<Integer, Pad> pads = new java.util.HashMap<>();
+    private boolean setting;                 // true while the program sets a text box
     /* windows the running program created: handle -> view on screen */
     private final java.util.HashMap<Integer, View> views = new java.util.HashMap<>();
     private final java.util.HashMap<Integer, FrameLayout> bodies = new java.util.HashMap<>();
@@ -415,6 +417,9 @@ public class MainActivity extends Activity {
             if (q[1].equals("html")) view(f); else notepad(f);
         } else if (q[0].equals("WIN") && q.length > 2) {
             windowEvent(q);
+        } else if (q[0].equals("DRAW") && q.length > 8) {
+            Pad pad = pads.get(Integer.parseInt(q[1]));
+            if (pad != null) pad.draw(q);
         } else if (q[0].equals("URL") && q.length > 1) {
             note("link requested  " + q[1]);
             popup().setTitle("Open this link?").setMessage(q[1])
@@ -435,7 +440,15 @@ public class MainActivity extends Activity {
             views.get(h).setVisibility(q[3].equals("1") ? View.VISIBLE : View.GONE);
         } else if (q[1].equals("text") && captions.containsKey(h)) {
             captions.get(h).setText(q[3]);
+        } else if (q[1].equals("hex") && captions.containsKey(h)) {
+            String hex = q.length > 3 ? q[3] : "";
+            byte[] b = new byte[hex.length() / 2];
+            for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+            setting = true;
+            captions.get(h).setText(new String(b, StandardCharsets.UTF_8));
+            setting = false;
         } else if (q[1].equals("del") && views.containsKey(h)) {
+            pads.remove(h);
             View v = views.remove(h);
             if (v.getParent() != null) ((ViewGroup) v.getParent()).removeView(v);
             bodies.remove(h);
@@ -464,6 +477,9 @@ public class MainActivity extends Activity {
             frame.addView(head);
             FrameLayout body = new FrameLayout(this);
             frame.addView(body, new LinearLayout.LayoutParams(dp(w), dp(Math.max(40, ht - 30))));
+            Pad pad = new Pad(this, h, dp(w), dp(Math.max(40, ht - 30)));
+            body.addView(pad);
+            pads.put(h, pad);
             FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2);
             p.leftMargin = dp(x);
             p.topMargin = dp(y);
@@ -476,9 +492,26 @@ public class MainActivity extends Activity {
         } else {
             FrameLayout body = bodies.get(parent);
             if (body == null) return;
-            TextView t = new TextView(this);
+            TextView t = kind.equals("e") ? new EditText(this) : new TextView(this);
             t.setText(text);
             t.setTextColor(Color.BLACK);
+            if (kind.equals("e")) {
+                t.setBackground(fill(Color.WHITE, Color.WHITE, 0xFF7F9DB9, 0));
+                t.setPadding(dp(4), dp(2), dp(4), dp(2));
+                t.setGravity(Gravity.TOP);
+                t.setTextSize(14);
+                t.addTextChangedListener(new android.text.TextWatcher() {
+                    public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                    public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                    public void afterTextChanged(android.text.Editable s) {
+                        if (setting) return;
+                        byte[] bytes = s.toString().getBytes(StandardCharsets.UTF_8);
+                        StringBuilder hex = new StringBuilder();
+                        for (int i = 0; i < Math.min(bytes.length, 8000); i++) hex.append(String.format("%02x", bytes[i] & 255));
+                        send("\u0002t " + h + " " + hex + "\n");
+                    }
+                });
+            }
             if (kind.equals("b")) {
                 t.setGravity(Gravity.CENTER);
                 t.setBackground(fill(Color.WHITE, 0xFFD6D2C2, 0xFF33558A, 4));
@@ -516,6 +549,7 @@ public class MainActivity extends Activity {
         views.clear();
         bodies.clear();
         captions.clear();
+        pads.clear();
     }
 
     private void note(String line) {
@@ -612,6 +646,77 @@ public class MainActivity extends Activity {
         @Override public void setAlpha(int a) { }
         @Override public void setColorFilter(ColorFilter f) { }
         @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /* The drawing surface of one window. Coordinates arrive as Windows pixels = dp. */
+    private class Pad extends View {
+        private final Bitmap bitmap;
+        private final Canvas canvas;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int handle;
+
+        Pad(Context context, int handle, int width, int height) {
+            super(context);
+            this.handle = handle;
+            bitmap = Bitmap.createBitmap(Math.max(1, width), Math.max(1, height), Bitmap.Config.ARGB_8888);
+            canvas = new Canvas(bitmap);
+            float d = getResources().getDisplayMetrics().density;
+            canvas.scale(d, d);
+        }
+
+        private int rgb(String bgr) {                  // Windows colours are BGR
+            int c = Integer.parseInt(bgr);
+            return Color.rgb(c & 255, c >> 8 & 255, c >> 16 & 255);
+        }
+
+        void draw(String[] q) {
+            float a = Float.parseFloat(q[3]), b = Float.parseFloat(q[4]);
+            float c = Float.parseFloat(q[5]), d = Float.parseFloat(q[6]);
+            boolean fill = !q[7].equals("-1"), line = !q[8].equals("-1");
+            paint.setStrokeWidth(1.5f);
+            if (q[2].equals("clear")) canvas.drawColor(rgb(q[7]));
+            else if (q[2].equals("text") && q.length > 9) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setTextSize(14);
+                if (fill) {
+                    paint.setColor(rgb(q[7]));
+                    canvas.drawRect(a, b, a + paint.measureText(q[9]), b + 17, paint);
+                }
+                paint.setColor(rgb(q[8]));
+                canvas.drawText(q[9], a, b + 13, paint);
+            } else if (q[2].equals("line")) {
+                if (line) { paint.setColor(rgb(q[8])); canvas.drawLine(a, b, c, d, paint); }
+            } else {
+                RectF r = new RectF(a, b, c, d);
+                boolean oval = q[2].equals("oval");
+                if (fill) {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(rgb(q[7]));
+                    if (oval) canvas.drawOval(r, paint); else canvas.drawRect(r, paint);
+                }
+                if (line) {
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setColor(rgb(q[8]));
+                    if (oval) canvas.drawOval(r, paint); else canvas.drawRect(r, paint);
+                }
+            }
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            c.drawBitmap(bitmap, 0, 0, null);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            int msg = e.getAction() == MotionEvent.ACTION_DOWN ? 0x201
+                    : e.getAction() == MotionEvent.ACTION_MOVE ? 0x200
+                    : e.getAction() == MotionEvent.ACTION_UP ? 0x202 : 0;
+            if (msg != 0) {
+                float d = getResources().getDisplayMetrics().density;
+                send("\u0002m " + handle + " " + msg + " " + (int) (e.getX() / d) + " " + (int) (e.getY() / d) + "\n");
+            }
+            return true;
+        }
     }
 
     /* My Computer: an old beige monitor with a fish swimming on it. */
