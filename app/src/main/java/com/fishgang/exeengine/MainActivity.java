@@ -31,6 +31,8 @@ public class MainActivity extends Activity {
     private File saving;
     private FrameLayout desk;
     private final java.util.HashMap<Integer, Pad> pads = new java.util.HashMap<>();
+    private final java.util.HashMap<Integer, LinearLayout> menuBars = new java.util.HashMap<>();
+    private final java.util.HashMap<String, java.util.ArrayList<String[]>> menus = new java.util.HashMap<>();
     private boolean setting;                 // true while the program sets a text box
     /* windows the running program created: handle -> view on screen */
     private final java.util.HashMap<Integer, View> views = new java.util.HashMap<>();
@@ -393,9 +395,13 @@ public class MainActivity extends Activity {
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
                 for (String line; (line = r.readLine()) != null; ) {
-                    String[] q = line.startsWith("\u0001") ? line.substring(1).split("\t", -1) : null;
-                    String text = line;
-                    runOnUiThread(() -> { if (p == proc) event(q, text); });
+                    java.util.ArrayList<String> batch = new java.util.ArrayList<>();
+                    batch.add(line);
+                    while (batch.size() < 200 && r.ready() && (line = r.readLine()) != null) batch.add(line);
+                    runOnUiThread(() -> {
+                        for (String s : batch)
+                            if (p == proc) event(s.startsWith("\u0001") ? s.substring(1).split("\t", -1) : null, s);
+                    });
                 }
                 runOnUiThread(() -> { if (p == proc) closeWindows(); });
             } catch (IOException ignored) { }
@@ -408,7 +414,7 @@ public class MainActivity extends Activity {
             log(line + "\n");
             if (line.startsWith("[sandbox]") || line.startsWith("engine:")) note(line);
         } else if (q[0].equals("CALL") && q.length > 2) {
-            boolean moved = q[1].equals("CreateWindowExA") || q[1].equals("MessageBoxA") || q[1].equals("WinExec") || q[1].equals("ShellExecuteA");
+            boolean moved = q[1].equals("CreateWindowExA") || q[1].equals("MessageBoxA") || q[1].startsWith("GetOpenFile") || q[1].startsWith("GetSaveFile") || q[1].equals("WinExec") || q[1].equals("ShellExecuteA");
             note((moved ? "translated  " : "handled     ") + q[1] + " x" + q[2]);
         } else if (q[0].equals("OPEN") && q.length > 2) {
             note("opened in app  " + q[2]);
@@ -420,6 +426,8 @@ public class MainActivity extends Activity {
         } else if (q[0].equals("DRAW") && q.length > 8) {
             Pad pad = pads.get(Integer.parseInt(q[1]));
             if (pad != null) pad.draw(q);
+        } else if (q[0].equals("PICK") && q.length > 1) {
+            pick(q[1].equals("save"));
         } else if (q[0].equals("URL") && q.length > 1) {
             note("link requested  " + q[1]);
             popup().setTitle("Open this link?").setMessage(q[1])
@@ -447,7 +455,13 @@ public class MainActivity extends Activity {
             setting = true;
             captions.get(h).setText(new String(b, StandardCharsets.UTF_8));
             setting = false;
+        } else if (q[1].equals("check") && captions.get(h) instanceof CompoundButton) {
+            captions.get(h).setTag(q[3].equals("1"));
+            ((CompoundButton) captions.get(h)).setChecked(q[3].equals("1"));
+        } else if (q[1].equals("menu") && menuBars.containsKey(h) && q.length > 5) {
+            addMenuItem(h, q[3], q[4], q[5]);
         } else if (q[1].equals("del") && views.containsKey(h)) {
+            menuBars.remove(h);
             pads.remove(h);
             View v = views.remove(h);
             if (v.getParent() != null) ((ViewGroup) v.getParent()).removeView(v);
@@ -473,13 +487,24 @@ public class MainActivity extends Activity {
             caption.setSingleLine();
             caption.setPadding(dp(8), dp(4), 0, dp(4));
             head.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
+            key(head, "Keys", 0xFF5A9BFF, 0xFF1C5FD6, c -> {
+                Pad target = pads.get(h);
+                if (target == null) return;
+                target.requestFocus();
+                ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                        .showSoftInput(target, 0);
+            });
             key(head, "X", 0xFFF08060, 0xFFC0341D, c -> send("\u0002x " + h + "\n"));
             frame.addView(head);
+            LinearLayout menuBar = box(LinearLayout.HORIZONTAL);
+            frame.addView(menuBar);
+            menuBars.put(h, menuBar);
             FrameLayout body = new FrameLayout(this);
             frame.addView(body, new LinearLayout.LayoutParams(dp(w), dp(Math.max(40, ht - 30))));
             Pad pad = new Pad(this, h, dp(w), dp(Math.max(40, ht - 30)));
             body.addView(pad);
             pads.put(h, pad);
+            pad.requestFocus();
             FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2);
             p.leftMargin = dp(x);
             p.topMargin = dp(y);
@@ -492,7 +517,8 @@ public class MainActivity extends Activity {
         } else {
             FrameLayout body = bodies.get(parent);
             if (body == null) return;
-            TextView t = kind.equals("e") ? new EditText(this) : new TextView(this);
+            TextView t = kind.equals("e") ? new EditText(this) : kind.equals("k") ? new CheckBox(this)
+                    : kind.equals("r") ? new RadioButton(this) : new TextView(this);
             t.setText(text);
             t.setTextColor(Color.BLACK);
             if (kind.equals("e")) {
@@ -510,6 +536,15 @@ public class MainActivity extends Activity {
                         for (int i = 0; i < Math.min(bytes.length, 8000); i++) hex.append(String.format("%02x", bytes[i] & 255));
                         send("\u0002t " + h + " " + hex + "\n");
                     }
+                });
+            }
+            if (t instanceof CompoundButton) {
+                CompoundButton box = (CompoundButton) t;
+                box.setButtonTintList(android.content.res.ColorStateList.valueOf(0xFF1C5FD6));
+                box.setTextSize(13);
+                box.setOnClickListener(c -> {
+                    box.setChecked(Boolean.TRUE.equals(box.getTag()));   // the program decides the state
+                    send("\u0002c " + h + "\n");
                 });
             }
             if (kind.equals("b")) {
@@ -550,6 +585,48 @@ public class MainActivity extends Activity {
         bodies.clear();
         captions.clear();
         pads.clear();
+        menuBars.clear();
+        menus.clear();
+    }
+
+    private void addMenuItem(int h, String title, String id, String text) {
+        String key = h + "/" + title;
+        if (!menus.containsKey(key)) {
+            java.util.ArrayList<String[]> list = new java.util.ArrayList<>();
+            menus.put(key, list);
+            TextView top = key(menuBars.get(h), title, 0xFFECE9D8, 0xFFDDD9C8, v -> {
+                PopupMenu popup = new PopupMenu(this, v);
+                for (int i = 0; i < list.size(); i++) popup.getMenu().add(0, i, i, list.get(i)[1]);
+                popup.setOnMenuItemClickListener(item -> {
+                    send("\u0002n " + h + " " + list.get(item.getItemId())[0] + "\n");
+                    return true;
+                });
+                popup.show();
+            });
+            top.setTextColor(Color.BLACK);
+        }
+        for (String[] old : menus.get(key)) if (old[0].equals(id)) return;
+        menus.get(key).add(new String[]{id, text});
+    }
+
+    /* The program's Open or Save dialog, limited to the files in C: */
+    private void pick(boolean save) {
+        AlertDialog.Builder b = popup().setCancelable(false).setTitle(save ? "Save as" : "Open")
+                .setNegativeButton("Cancel", (d, w) -> send("\u0002f \n"));
+        if (save) {
+            EditText name = new EditText(this);
+            name.setSingleLine();
+            name.setHint("file name");
+            b.setView(name).setPositiveButton("Save", (d, w) -> send("\u0002f " + name.getText().toString().trim() + "\n"));
+        } else {
+            File[] all = drive().listFiles(File::isFile);
+            File[] files = all == null ? new File[0] : all;
+            String[] names = new String[files.length];
+            for (int i = 0; i < files.length; i++) names[i] = files[i].getName();
+            if (names.length == 0) b.setMessage("No files in C: yet.");
+            else b.setItems(names, (d, i) -> send("\u0002f " + names[i] + "\n"));
+        }
+        dialog = b.show();
     }
 
     private void note(String line) {
@@ -590,9 +667,10 @@ public class MainActivity extends Activity {
         } else {
             if (q.length < 4) return;
             b.setTitle(q[2]).setMessage(q[3])
-             .setPositiveButton(q[1].equals("4") ? "Yes" : "OK", (d, w) -> send("\u0002y\n"));
+             .setPositiveButton(q[1].equals("4") || q[1].equals("3") ? "Yes" : "OK", (d, w) -> send("\u0002y\n"));
             if (!q[1].equals("0"))
-                b.setNegativeButton(q[1].equals("4") ? "No" : "Cancel", (d, w) -> send("\u0002n\n"));
+                b.setNegativeButton(q[1].equals("4") || q[1].equals("3") ? "No" : "Cancel", (d, w) -> send("\u0002n\n"));
+            if (q[1].equals("3")) b.setNeutralButton("Cancel", (d, w) -> send("\u0002c\n"));
         }
         dialog = b.show();
     }
@@ -655,8 +733,47 @@ public class MainActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final int handle;
 
+        /* Android key -> Windows virtual key and character */
+        private boolean press(KeyEvent e) {
+            int code = e.getKeyCode(), vk = 0, ch = e.getUnicodeChar();
+            if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) vk = 65 + code - KeyEvent.KEYCODE_A;
+            else if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) vk = 48 + code - KeyEvent.KEYCODE_0;
+            else if (code == KeyEvent.KEYCODE_DPAD_LEFT) vk = 37;
+            else if (code == KeyEvent.KEYCODE_DPAD_UP) vk = 38;
+            else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) vk = 39;
+            else if (code == KeyEvent.KEYCODE_DPAD_DOWN) vk = 40;
+            else if (code == KeyEvent.KEYCODE_ENTER) { vk = 13; ch = 13; }
+            else if (code == KeyEvent.KEYCODE_DEL) { vk = 8; ch = 8; }
+            else if (code == KeyEvent.KEYCODE_ESCAPE) { vk = 27; ch = 27; }
+            else if (code == KeyEvent.KEYCODE_TAB) { vk = 9; ch = 9; }
+            else if (code == KeyEvent.KEYCODE_SPACE) vk = 32;
+            if (vk == 0 && (ch == 0 || code == KeyEvent.KEYCODE_BACK)) return false;
+            send("\u0002k " + handle + " " + vk + " " + (ch > 0 && ch < 256 ? ch : 0) + "\n");
+            return true;
+        }
+
+        @Override public boolean onKeyDown(int code, KeyEvent e) {
+            return press(e) || super.onKeyDown(code, e);
+        }
+
+        @Override public boolean onCheckIsTextEditor() { return true; }
+
+        @Override public android.view.inputmethod.InputConnection onCreateInputConnection(
+                android.view.inputmethod.EditorInfo info) {
+            info.inputType = android.text.InputType.TYPE_NULL;
+            return new android.view.inputmethod.BaseInputConnection(this, false) {
+                @Override public boolean commitText(CharSequence text, int cursor) {
+                    for (int i = 0; i < text.length(); i++)
+                        if (text.charAt(i) < 256) send("\u0002k " + handle + " 0 " + (int) text.charAt(i) + "\n");
+                    return true;
+                }
+            };
+        }
+
         Pad(Context context, int handle, int width, int height) {
             super(context);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
             this.handle = handle;
             bitmap = Bitmap.createBitmap(Math.max(1, width), Math.max(1, height), Bitmap.Config.ARGB_8888);
             canvas = new Canvas(bitmap);
@@ -711,6 +828,7 @@ public class MainActivity extends Activity {
             int msg = e.getAction() == MotionEvent.ACTION_DOWN ? 0x201
                     : e.getAction() == MotionEvent.ACTION_MOVE ? 0x200
                     : e.getAction() == MotionEvent.ACTION_UP ? 0x202 : 0;
+            if (msg == 0x201) requestFocus();
             if (msg != 0) {
                 float d = getResources().getDisplayMetrics().density;
                 send("\u0002m " + handle + " " + msg + " " + (int) (e.getX() / d) + " " + (int) (e.getY() / d) + "\n");
