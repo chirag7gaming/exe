@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,18 +28,19 @@ static _Noreturn void die(const char *fmt, ...) {
     fprintf(stderr, "engine: "); vfprintf(stderr, fmt, a);
     fprintf(stderr, " (at 0x%08x)\n", at); exit(2);
 }
-static uint8_t *ptr(uint32_t addr, uint32_t len) {
+#define HOT static inline __attribute__((always_inline))
+HOT uint8_t *ptr(uint32_t addr, uint32_t len) {
     uint32_t off = addr - base;
-    if (off >= MEM_SIZE || len > MEM_SIZE - off) die("bad memory access 0x%08x", addr);
+    if (__builtin_expect(off >= MEM_SIZE || len > MEM_SIZE - off, 0)) die("bad memory access 0x%08x", addr);
     return mem + off;
 }
 /* assumes a little-endian host (ARM Android and x86 are) */
-static uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, ptr(a, 4), 4); return v; }
-static void wr32(uint32_t a, uint32_t v) { memcpy(ptr(a, 4), &v, 4); }
+HOT uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, ptr(a, 4), 4); return v; }
+HOT void wr32(uint32_t a, uint32_t v) { memcpy(ptr(a, 4), &v, 4); }
 static void push(uint32_t v) { r[ESP] -= 4; wr32(r[ESP], v); }
 static uint32_t pop(void) { uint32_t v = rd32(r[ESP]); r[ESP] += 4; return v; }
-static uint8_t f8(void) { return *ptr(eip++, 1); }
-static uint32_t f32(void) { uint32_t v = rd32(eip); eip += 4; return v; }
+HOT uint8_t f8(void) { return *ptr(eip++, 1); }
+HOT uint32_t f32(void) { uint32_t v = rd32(eip); eip += 4; return v; }
 static uint32_t s8(void) { return (uint32_t)(int32_t)(int8_t)f8(); }
 
 typedef struct { int reg, rm, is_mem; uint32_t addr; } ModRM;
@@ -47,7 +50,7 @@ static uint32_t fs_addr(uint32_t off) {
     if (off != 0 && off != 4 && off != 8 && off != 0x18) die("FS:[0x%x] is not supported yet", off);
     return teb + off;
 }
-static ModRM modrm(void) {
+HOT ModRM modrm(void) {
     uint8_t b = f8(); int mod = b >> 6;
     ModRM m = { (b >> 3) & 7, b & 7, mod != 3, 0 };
     if (!m.is_mem) return m;
@@ -64,13 +67,16 @@ static ModRM modrm(void) {
 }
 static uint32_t get(ModRM m) { return m.is_mem ? rd32(m.addr) : r[m.rm]; }
 
-static int cf, sf, of, pf;
-static void result_flags(uint32_t v, int bits) {
+static int cf, sf, of;
+static uint8_t pf_byte;
+#define PARITY (!__builtin_parity(pf_byte))
+#define SET_PF(x) (pf_byte = (x) ? 0 : 1)     /* 0 has even parity, 1 has odd */
+HOT void result_flags(uint32_t v, int bits) {
     uint32_t mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1;
-    zf = (v & mask) == 0; sf = (v >> (bits - 1)) & 1; pf = !__builtin_parity(v & 0xFF);
+    zf = (v & mask) == 0; sf = (v >> (bits - 1)) & 1; pf_byte = v & 0xFF;
 }
 /* 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP */
-static uint32_t arith(int op, uint32_t a, uint32_t b, int bits) {
+HOT uint32_t arith(int op, uint32_t a, uint32_t b, int bits) {
     uint32_t mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1, top = 1u << (bits - 1), v;
     a &= mask; b &= mask;
     if (op == 0 || op == 2) {
@@ -91,7 +97,7 @@ static int cond(int c) {
     switch (c >> 1) {
     case 0: t = of; break;              case 1: t = cf; break;
     case 2: t = zf; break;              case 3: t = cf || zf; break;
-    case 4: t = sf; break;              case 5: t = pf; break;
+    case 4: t = sf; break;              case 5: t = PARITY; break;
     case 6: t = sf != of; break;        default: t = zf || sf != of; break;
     }
     return (c & 1) ? !t : t;
@@ -128,7 +134,7 @@ static int reply(void) {
         if (n < sizeof line) line[n++] = c;
         if (c != '\n') continue;
         if (n > 1 && line[0] == 2) {
-            if (line[1] == 'y' || line[1] == 'n') return line[1];
+            if (line[1] == 'y' || line[1] == 'n' || line[1] == 'c') return line[1];
             n = 0; continue;                 /* a stray window event */
         }
         if (n <= sizeof stash - sn) { memcpy(stash + sn, line, n); sn += n; }
@@ -244,7 +250,7 @@ static void show(FILE *t, const char *x) {      /* drop control characters */
 }
 static uint32_t message_box(uint32_t text, uint32_t title, uint32_t type) {
     int kind = type & 15;
-    if (kind != 0 && kind != 1 && kind != 4) die("unsupported MessageBox type %d", kind);
+    if (kind != 0 && kind != 1 && kind != 3 && kind != 4) die("unsupported MessageBox type %d", kind);
     if (ui) {
         fprintf(stderr, "\001BOX\t%d\t", kind);
         show(stderr, title ? str(title) : "Error"); fputc('\t', stderr);
@@ -252,13 +258,13 @@ static uint32_t message_box(uint32_t text, uint32_t title, uint32_t type) {
         fputc('\n', stderr);
         int c = reply();
         if (!c) { last_error = 6; return 0; }
-        return kind == 0 ? 1 : kind == 1 ? (c == 'y' ? 1 : 2) : (c == 'y' ? 6 : 7);
+        return kind == 3 ? (c == 'y' ? 6 : c == 'n' ? 7 : 2) : kind == 0 ? 1 : kind == 1 ? (c == 'y' ? 1 : 2) : (c == 'y' ? 6 : 7);
     }
     FILE *t = fopen("/dev/tty", "r+");
     if (!t) { last_error = 6; return 0; }
     fputs("\n+-- ", t); show(t, title ? str(title) : "Error");
     fputs("\n| ", t); if (text) show(t, str(text));
-    const char *ask = kind == 4 ? "[y] Yes  [n] No" : kind == 1 ? "[o] OK  [c] Cancel" : "[Enter] OK";
+    const char *ask = kind == 3 ? "[y] Yes  [n] No  [c] Cancel" : kind == 4 ? "[y] Yes  [n] No" : kind == 1 ? "[o] OK  [c] Cancel" : "[Enter] OK";
     uint32_t res = 0; char line[16];
     while (!res) {
         fprintf(t, "\n+-- %s: ", ask); fflush(t);
@@ -266,7 +272,7 @@ static uint32_t message_box(uint32_t text, uint32_t title, uint32_t type) {
         char c = line[0] | 32;
         if (kind == 0) res = 1;
         else if (kind == 1) res = c == 'o' ? 1 : c == 'c' ? 2 : 0;
-        else res = c == 'y' ? 6 : c == 'n' ? 7 : 0;
+        else res = c == 'y' ? 6 : c == 'n' ? 7 : c == 'c' && kind == 3 ? 2 : 0;
     }
     fclose(t);
     return res;
@@ -321,6 +327,7 @@ static uint32_t dup_str(const char *s) {
 }
 static uint32_t errno_at, fmode_at, commode_at, iob_at, atexit_fn[64], exit_filter;
 static int natexit;
+static uint32_t rand_seed = 1;
 static char prog_name[256];
 /* streams: 0..2 are stdin, stdout, stderr (_iob); the rest come from fopen */
 static struct { uint32_t at, handle; int binary; } streams[3 + MAX_FILES];
@@ -451,6 +458,8 @@ static int crt(const char *n, uint32_t *out) {
             if (d || !*ptr(a, 1)) { v = d < 0 ? (uint32_t)-1 : d > 0; break; }
         }
     }
+    else if (!strcmp(n, "srand")) rand_seed = arg(0);
+    else if (!strcmp(n, "rand")) { rand_seed = rand_seed * 214013u + 2531011u; v = (rand_seed >> 16) & 0x7FFF; }
     else if (!strcmp(n, "atoi")) v = (uint32_t)strtol(str(arg(0)), NULL, 10);
     else if (!strcmp(n, "wcslen")) { for (a = arg(0); *ptr(a, 1) || *ptr(a + 1, 1); a += 2) v++; }
     else if (!strcmp(n, "fopen")) v = c_fopen(str(arg(0)), str(arg(1)));
@@ -562,7 +571,7 @@ static uint32_t shell_open(const char *file, const char *params) {
 /* ---- windows: the app draws them, the engine keeps the Windows behaviour ---- */
 #define MAX_WIN 64
 #define H_WIN 0x10000u
-static struct { int used, kind, visible, dirty, erase, w, h, x, y; uint32_t parent, proc, id, bg, brush, pen, fg, bk; int bkmode; char *text; } wins[MAX_WIN];
+static struct { int used, kind, visible, dirty, erase, w, h, x, y; uint32_t style, checked, parent, proc, id, bg, brush, pen, fg, bk; int bkmode; char *text; } wins[MAX_WIN];
 #define H_DC 0x20000u
 #define H_OBJ 0x30000u
 #define H_STOCK 0x40000u
@@ -589,6 +598,10 @@ static uint32_t background(uint32_t v) {       /* hbrBackground: a system colour
 static void draw(int i, const char *op, int a, int b, int c, int d, int32_t fill, int32_t line) {
     fprintf(stderr, "\001DRAW\t%u\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n", H_WIN + i, op, a, b, c, d, fill, line);
 }
+static void set_check(int i, int on) {
+    wins[i].checked = on != 0;
+    fprintf(stderr, "\001WIN\tcheck\t%u\t%d\n", H_WIN + i, on != 0);
+}
 static void set_text(int i, const char *t) {
     free(wins[i].text); wins[i].text = strdup(t);
     fprintf(stderr, "\001WIN\thex\t%u\t", H_WIN + i);
@@ -596,7 +609,18 @@ static void set_text(int i, const char *t) {
     fputc('\n', stderr);
 }
 static struct { char name[64]; uint32_t proc; } classes[16];
-static struct { uint32_t h, msg, wp, lp; } queue[32];
+static struct { uint32_t h, msg, wp, lp, ch; } queue[32];
+static uint32_t pending_char;                 /* what TranslateMessage will post */
+static struct { uint32_t h, id, ms; int64_t due; } timers[8];
+static int64_t now_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* menus are built by the program, then sent to the app when attached */
+#define H_MENU 0x50000u
+static struct { int used; char title[48]; } popups[16];
+static struct { int menu; uint32_t id; char text[48]; } items[96];
+static int npop, nitem;
 static int nclass, qlen, quitting;
 static uint32_t quit_code;
 static int win_index(uint32_t h) {
@@ -614,7 +638,7 @@ static uint32_t send_message(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp)
 }
 static void post(uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp) {
     if (qlen == 32) return;
-    queue[qlen].h = h; queue[qlen].msg = msg; queue[qlen].wp = wp; queue[qlen++].lp = lp;
+    queue[qlen].ch = 0; queue[qlen].h = h; queue[qlen].msg = msg; queue[qlen].wp = wp; queue[qlen++].lp = lp;
 }
 static void destroy(uint32_t h) {
     int i = win_index(h);
@@ -623,6 +647,7 @@ static void destroy(uint32_t h) {
     free(wins[i].text); wins[i].text = NULL;
     for (int k = 0; k < MAX_WIN; k++) if (wins[k].used && wins[k].parent == h) destroy(H_WIN + k);
     wins[i].used = 0;
+    for (int k = 0; k < 8; k++) if (timers[k].h == h) timers[k].h = 0;
     fprintf(stderr, "\001WIN\tdel\t%u\n", H_WIN + i);
 }
 static uint32_t register_class(uint32_t proc, uint32_t name, uint32_t bg) {
@@ -630,6 +655,54 @@ static uint32_t register_class(uint32_t proc, uint32_t name, uint32_t bg) {
     snprintf(classes[nclass].name, 64, "%s", str(name));
     classes[nclass].proc = proc; class_bg[nclass] = background(bg);
     return 0xC000 + nclass++;
+}
+static int menu_index(uint32_t h) {
+    uint32_t i = h - H_MENU;
+    return i < (uint32_t)npop && popups[i].used ? (int)i : -1;
+}
+/* a menu bar holds popups; each popup holds commands */
+static void send_menu(int i) {
+    int bar = menu_index(wins[i].id);
+    if (bar < 0) return;
+    for (int k = 0; k < nitem; k++) {
+        if (items[k].menu != bar) continue;
+        int sub_ = menu_index(items[k].id);
+        if (sub_ < 0) { fprintf(stderr, "\001WIN\tmenu\t%u\t%s\t%u\t%s\n", H_WIN + i, "Menu", items[k].id, items[k].text); continue; }
+        for (int j = 0; j < nitem; j++)
+            if (items[j].menu == sub_ && items[j].text[0])
+                fprintf(stderr, "\001WIN\tmenu\t%u\t%s\t%u\t%s\n", H_WIN + i, items[k].text, items[j].id, items[j].text);
+    }
+}
+/* Open/Save dialog: the app lists the files of C: and answers "\002f name" */
+static uint32_t file_dialog(uint32_t ofn, int save) {
+    if (!ui) return 0;
+    uint32_t buf = rd32(ofn + 28), max = rd32(ofn + 32);
+    fprintf(stderr, "\001PICK\t%s\n", save ? "save" : "open");
+    char line[300], c; size_t n = 0;
+    while (read(0, &c, 1) == 1) {
+        if (n < sizeof line - 1) line[n++] = c;
+        if (c != '\n') continue;
+        line[n - 1] = 0;
+        if (line[0] == 2 && line[1] == 'f') {
+            const char *name = line + 3;
+            if (!line[2] || !*name || strpbrk(name, "\\/:") || !strcmp(name, "..") || strlen(name) + 4 > max) return 0;
+            snprintf((char *)ptr(buf, max), max, "C:\\%s", name);
+            return 1;
+        }
+        n = 0;                                    /* stray window events are dropped */
+    }
+    return 0;
+}
+static void fire_timers(void) {
+    int64_t t = now_ms();
+    for (int k = 0; k < 8; k++)
+        if (timers[k].h && t >= timers[k].due) { timers[k].due = t + timers[k].ms; post(timers[k].h, 0x113, timers[k].id, 0); }
+}
+static int next_timer(void) {                     /* ms until one is due, or -1 */
+    int64_t best = -1, t = now_ms();
+    for (int k = 0; k < 8; k++)
+        if (timers[k].h) { int64_t d = timers[k].due > t ? timers[k].due - t : 0; if (best < 0 || d < best) best = d; }
+    return (int)best;
 }
 static uint32_t create_window(void) {
     uint32_t cls = arg(1), text = arg(2), style = arg(3), parent = arg(8), id = arg(9), param = arg(11);
@@ -640,8 +713,9 @@ static uint32_t create_window(void) {
     for (int k = 0; k < nclass; k++)
         if (name ? !strcasecmp(name, classes[k].name) : cls == 0xC000u + k) { kind = 'w'; proc = classes[k].proc; bg = class_bg[k]; }
     if (!kind && name && !strcasecmp(name, "BUTTON")) {
-        if ((style & 15) > 1) { fputs("engine: only push buttons are supported\n", stderr); last_error = 50; return 0; }
-        kind = 'b';
+        int st = style & 15;
+        kind = st <= 1 ? 'b' : st == 2 || st == 3 ? 'k' : st == 4 || st == 9 ? 'r' : st == 7 ? 's' : 0;
+        if (!kind) { fputs("engine: this button style is not supported\n", stderr); last_error = 50; return 0; }
     }
     if (!kind && name && !strcasecmp(name, "STATIC")) kind = 's';
     if (!kind && name && !strcasecmp(name, "EDIT")) kind = 'e';
@@ -653,6 +727,7 @@ static uint32_t create_window(void) {
     wins[i].used = 1; wins[i].kind = kind; wins[i].parent = parent; wins[i].proc = proc; wins[i].id = id;
     wins[i].visible = (style & 0x10000000u) != 0;         /* WS_VISIBLE */
     uint32_t hwnd = H_WIN + i;
+    wins[i].style = style; wins[i].checked = 0;
     wins[i].x = x; wins[i].y = y; wins[i].w = w; wins[i].h = h; wins[i].bg = bg; wins[i].dirty = proc != 0; wins[i].erase = 1;
     wins[i].brush = H_STOCK + 0; wins[i].pen = H_STOCK + 7; wins[i].fg = 0; wins[i].bk = 0xFFFFFF; wins[i].bkmode = 2;
     free(wins[i].text); wins[i].text = strdup(text ? str(text) : "");
@@ -660,6 +735,7 @@ static uint32_t create_window(void) {
     if (text) show(stderr, str(text));
     fputc('\n', stderr);
     if (kind == 'w') draw(i, "clear", 0, 0, 0, 0, bg, -1);
+    if (kind == 'w' && !parent && id >= H_MENU) send_menu(i);
     if (proc) {                                           /* WM_CREATE with its CREATESTRUCT */
         uint32_t cs = heap(48);
         if (!cs) die("out of memory");
@@ -672,20 +748,38 @@ static uint32_t create_window(void) {
     return hwnd;
 }
 /* waits for one thing from the app; other input is kept for the program */
-static void wait_event(void) {
+static void wait_event(int timeout) {
     static char line[20000]; char c; size_t n = 0;
     fflush(NULL);
-    while (read(0, &c, 1) == 1) {
+    for (;;) {
+        struct pollfd in = { 0, POLLIN, 0 };
+        if (!n && poll(&in, 1, timeout) == 0) return;
+        if (read(0, &c, 1) != 1) break;
         if (n < sizeof line - 1) line[n++] = c;
         if (c != '\n') continue;
         line[n] = 0;
-        if (line[0] == 2 && line[1] && strchr("cxtm", line[1])) {
+        if (line[0] == 2 && line[1] && strchr("cxtmkn", line[1])) {
             char *p = line + 2;
             uint32_t h = strtoul(p, &p, 10); int i = win_index(h);
             n = 0;
             if (i < 0) continue;
             if (line[1] == 'x') post(h, 0x10, 0, 0);
-            else if (line[1] == 'c') post(wins[i].parent, 0x111, wins[i].id & 0xFFFF, h);
+            else if (line[1] == 'n') post(h, 0x111, (uint32_t)strtoul(p, &p, 10) & 0xFFFF, 0);   /* menu */
+            else if (line[1] == 'k') {                  /* key: virtual code, then character */
+                uint32_t vk = strtoul(p, &p, 10), ch = strtoul(p, &p, 10);
+                if (vk) { post(h, 0x100, vk & 0xFF, 1); if (qlen) queue[qlen - 1].ch = ch & 0xFF; post(h, 0x101, vk & 0xFF, 0xC0000001u); }
+                else if (ch) post(h, 0x102, ch & 0xFF, 1);
+            }
+            else if (line[1] == 'c') {
+                int st = wins[i].style & 15;
+                if (st == 3) set_check(i, !wins[i].checked);
+                if (st == 9) {                          /* auto radio: clear its neighbours */
+                    for (int k = 0; k < MAX_WIN; k++)
+                        if (wins[k].used && wins[k].parent == wins[i].parent && (wins[k].style & 15) == 9 && wins[k].kind == 'r') set_check(k, 0);
+                    set_check(i, 1);
+                }
+                post(wins[i].parent, 0x111, wins[i].id & 0xFFFF, h);
+            }
             else if (line[1] == 'm') {                   /* mouse */
                 uint32_t msg = strtoul(p, &p, 10); int x = (int)strtol(p, &p, 10), y = (int)strtol(p, &p, 10);
                 if (msg < 0x200 || msg > 0x202) continue;
@@ -823,24 +917,86 @@ static int user32(const char *n, uint32_t *result) {      /* stdcall: pops its o
         args = 2;
         for (int k = 0; k < MAX_WIN; k++) if (wins[k].used && wins[k].parent == arg(0) && wins[k].id == arg(1)) v = H_WIN + k;
     }
-    else if (!strcmp(n, "GetMessageA")) {
-        args = 4;
-        while (!qlen && !quitting && painting() < 0) wait_event();
+    else if (!strcmp(n, "GetMessageA") || !strcmp(n, "PeekMessageA")) {
+        int peek = n[0] == 'P', remove = !peek || (arg(4) & 1);
+        args = peek ? 5 : 4;
+        if (peek) wait_event(0);
+        while (!qlen && !quitting) {
+            fire_timers();
+            if (qlen || painting() >= 0 || peek) break;
+            wait_event(next_timer());
+        }
         uint32_t m = arg(0);
         memset(ptr(m, 28), 0, 28);
         if (qlen) {
             wr32(m, queue[0].h); wr32(m + 4, queue[0].msg); wr32(m + 8, queue[0].wp); wr32(m + 12, queue[0].lp);
-            memmove(queue, queue + 1, --qlen * sizeof queue[0]); v = 1;
-        } else if (!quitting) { wr32(m, H_WIN + painting()); wr32(m + 4, 0x0F /* WM_PAINT */); v = 1; }
-        else { wr32(m + 4, 0x12 /* WM_QUIT */); wr32(m + 8, quit_code); quitting = 0; }
+            pending_char = queue[0].ch;
+            if (remove) memmove(queue, queue + 1, --qlen * sizeof queue[0]);
+            v = 1;
+        } else if (quitting) { wr32(m + 4, 0x12); wr32(m + 8, quit_code); v = peek; if (remove) quitting = 0; }
+        else if (painting() >= 0) { wr32(m, H_WIN + painting()); wr32(m + 4, 0x0F); v = 1; }
     }
-    else if (!strcmp(n, "TranslateMessage")) args = 1;    /* no keyboard messages */
+    else if (!strcmp(n, "TranslateMessage")) {
+        uint32_t m = arg(0); args = 1;
+        if (rd32(m + 4) == 0x100 && pending_char) { post(rd32(m), 0x102, pending_char, 1); pending_char = 0; v = 1; }
+    }
     else if (!strcmp(n, "DispatchMessageA")) {
         uint32_t m = arg(0); args = 1;
         v = send_message(rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12));
     }
     else if (!strcmp(n, "DefWindowProcA")) { args = 4; int i = win_index(arg(0));
         if (arg(1) == 0x10) destroy(arg(0)); else if (arg(1) == 0x0F && i >= 0) wins[i].dirty = 0; }
+    else if (!strcmp(n, "SetTimer")) {
+        int k = 0; args = 4;
+        if (arg(3)) die("timer callbacks are not supported; use WM_TIMER");
+        while (k < 8 && timers[k].h && !(timers[k].h == arg(0) && timers[k].id == arg(1))) k++;
+        if (k < 8 && win_index(arg(0)) >= 0) {
+            timers[k].h = arg(0); timers[k].id = arg(1); timers[k].ms = arg(2) < 15 ? 15 : arg(2);
+            timers[k].due = now_ms() + timers[k].ms; v = arg(1) ? arg(1) : 1;
+        }
+    }
+    else if (!strcmp(n, "KillTimer")) {
+        args = 2;
+        for (int k = 0; k < 8; k++) if (timers[k].h == arg(0) && timers[k].id == arg(1)) { timers[k].h = 0; v = 1; }
+    }
+    else if (!strcmp(n, "lstrlenA")) { args = 1; v = arg(0) ? strlen(str(arg(0))) : 0; }
+    else if (!strcmp(n, "GetTickCount")) { args = 0; v = (uint32_t)now_ms(); }
+    else if (!strcmp(n, "SetFocus")) { args = 1; v = 0; }     /* the touched window has the keys */
+    else if (!strcmp(n, "CreateMenu") || !strcmp(n, "CreatePopupMenu")) {
+        args = 0; if (npop < 16) { popups[npop].used = 1; v = H_MENU + npop++; }
+    }
+    else if (!strcmp(n, "AppendMenuA")) {
+        int m = menu_index(arg(0)); args = 4;
+        if (m >= 0 && nitem < 96) {
+            items[nitem].menu = m; items[nitem].id = arg(2);
+            const char *t = (arg(1) & 0x800) || !arg(3) ? "" : str(arg(3));   /* separators have no text */
+            int k = 0;
+            for (; *t && k < 47; t++) if (*t != '&' && (unsigned char)*t >= 32) items[nitem].text[k++] = *t;
+            items[nitem++].text[k] = 0; v = 1;
+        }
+    }
+    else if (!strcmp(n, "SetMenu")) {
+        int i = win_index(arg(0)); args = 2;
+        if (i >= 0) { wins[i].id = arg(1); send_menu(i); v = 1; }
+    }
+    else if (!strcmp(n, "SendMessageA")) {
+        int i = win_index(arg(0)); args = 4;
+        if (i < 0) last_error = 1400;
+        else if (wins[i].proc) v = send_message(arg(0), arg(1), arg(2), arg(3));
+        else if (arg(1) == 0xF0) v = wins[i].checked;
+        else if (arg(1) == 0xF1) set_check(i, arg(2) == 1);
+        else die("SendMessage 0x%x to a control is not supported", arg(1));
+    }
+    else if (!strcmp(n, "CheckDlgButton") || !strcmp(n, "IsDlgButtonChecked") || !strcmp(n, "CheckRadioButton")) {
+        args = n[0] == 'I' ? 2 : n[5] == 'D' ? 3 : 4;
+        for (int k = 0; k < MAX_WIN; k++) {
+            if (!wins[k].used || wins[k].parent != arg(0)) continue;
+            if (n[0] == 'I') { if (wins[k].id == arg(1)) v = wins[k].checked; }
+            else if (args == 3) { if (wins[k].id == arg(1)) { set_check(k, arg(2) == 1); v = 1; } }
+            else if (wins[k].id >= arg(1) && wins[k].id <= arg(2)) { set_check(k, wins[k].id == arg(3)); v = 1; }
+        }
+    }
+    else if (!strcmp(n, "GetOpenFileNameA") || !strcmp(n, "GetSaveFileNameA")) { args = 1; v = file_dialog(arg(0), n[3] == 'S'); }
     else if (!strcmp(n, "DestroyWindow")) { args = 1; v = win_index(arg(0)) >= 0; destroy(arg(0)); }
     else if (!strcmp(n, "PostQuitMessage")) { args = 1; quitting = 1; quit_code = arg(0); }
     else if (!strcmp(n, "GetStartupInfoA")) { args = 1; memset(ptr(arg(0), 68), 0, 68); wr32(arg(0), 68); }
@@ -974,21 +1130,21 @@ static void load(const char *path) {
 }
 
 /* ---- operands of 8, 16 or 32 bits ---- */
-static uint32_t rg(int i, int n) {
+HOT uint32_t rg(int i, int n) {
     if (n == 8) return (r[i & 3] >> (i > 3 ? 8 : 0)) & 0xFF;
     return n == 16 ? r[i] & 0xFFFF : r[i];
 }
-static void wg(int i, uint32_t v, int n) {
+HOT void wg(int i, uint32_t v, int n) {
     if (n == 8) { int s = i > 3 ? 8 : 0; r[i & 3] = (r[i & 3] & ~(0xFFu << s)) | ((v & 0xFF) << s); }
     else if (n == 16) r[i] = (r[i] & 0xFFFF0000u) | (v & 0xFFFF);
     else r[i] = v;
 }
-static uint32_t rd(ModRM m, int n) {
+HOT uint32_t rd(ModRM m, int n) {
     uint32_t v = 0;
     if (!m.is_mem) return rg(m.rm, n);
     memcpy(&v, ptr(m.addr, n / 8), n / 8); return v;
 }
-static void wr(ModRM m, uint32_t v, int n) {
+HOT void wr(ModRM m, uint32_t v, int n) {
     if (m.is_mem) memcpy(ptr(m.addr, n / 8), &v, n / 8); else wg(m.rm, v, n);
 }
 static uint32_t imm(int n) {
@@ -1074,7 +1230,7 @@ static void fcompare(double a, double b) {
 }
 static void fcomi_flags(double a, double b) {
     int un = a != a || b != b;
-    zf = un || a == b; pf = un; cf = un || a < b; of = sf = 0;
+    zf = un || a == b; SET_PF(un); cf = un || a < b; of = sf = 0;
 }
 static double fop(int k, double a, double b) {
     switch (k) { case 0: return a + b; case 1: return a * b; case 4: return a - b;
@@ -1174,7 +1330,7 @@ static void fpu(int op) {
         }
     }
     if ((op == 0xDA || op == 0xDB) && g < 4) {   /* FCMOVcc */
-        int c = g == 0 ? cf : g == 1 ? zf : g == 2 ? cf || zf : pf;
+        int c = g == 0 ? cf : g == 1 ? zf : g == 2 ? cf || zf : PARITY;
         if (op == 0xDB) c = !c;
         if (c) ST(0) = ST(i);
         return;
@@ -1241,7 +1397,7 @@ static void step(void) {
     switch (op) {
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: fpu(op); break;
     case 0x9B: break;                            /* FWAIT */
-    case 0x9E: v = rg(4, 8); sf = v >> 7 & 1; zf = v >> 6 & 1; pf = v >> 2 & 1; cf = v & 1; break;   /* SAHF */
+    case 0x9E: v = rg(4, 8); sf = v >> 7 & 1; zf = v >> 6 & 1; SET_PF(v >> 2 & 1); cf = v & 1; break;   /* SAHF */
     case 0x90: break;
     case 0xFC: break;                            /* CLD: already forward */
     case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
@@ -1344,6 +1500,8 @@ int main(int argc, char **argv) {
     else if (argc != 2) {
         fprintf(stderr, "usage: %s [--files=allow|ask|block] program.exe\n", argv[0]); return 1; }
     ui = getenv("EXE_UI") != NULL;
+    static char err_buf[1 << 14];
+    if (ui) setvbuf(stderr, err_buf, _IOLBF, sizeof err_buf);
     if (ui) atexit(report);
     load(prog); run(); return 0;
 }
